@@ -474,11 +474,13 @@ a {
 
 .countdown-kicker {
   font-family: var(--pixel-ui);
-  font-size: 11px;
+  font-size: clamp(18px, 2vw, 24px);
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
+  line-height: 1.2;
   color: #f8fafc;
   text-shadow: 2px 2px 0 #02050c, -2px -2px 0 #02050c, 2px -2px 0 #02050c, -2px 2px 0 #02050c;
+  transform: translateY(-28px);
 }
 
 .countdown-value {

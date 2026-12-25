@@ -5,7 +5,7 @@
 A fast, zero-tutorial, 90-second **visual-first rhythm survivor** mini-game engineered specifically for offline esports event booths — complete with a **second-monitor live leaderboard (`?mode=board`)**, procedural copyright-safe Web Audio synth beats, and an offline PNG + QR receipt card.
 
 ## Why It Fits an Event Booth
-- **Strictly under 3 minutes**: Every run ends at **90 seconds** (`0:00–0:20` Warm-Up → `0:20–0:55` Swarm Rush → `0:55–1:30` Boss Drop with tempo lift and track rearrangement).
+- **Strictly under 3 minutes**: Every run ends at **90 seconds** (`0:00–0:20` Warm-Up → `0:20–0:55` Swarm Rush → `0:55–1:30` Boss Drop with a 3-second spawn-zone telegraph, tempo lift, and track rearrangement).
 - **Pure single-action controls**: Aim with the mouse or touch (clamped inside the arena bounds) and **Click / Tap** on the visual beat ring to **dash-slash through enemies** with a landing shockwave. No keyboard walking mode — everyone competes on the same fair input.
 - **High-stakes 3-shield survival**: Only **3 Shield HP**, dash invulnerability strictly capped to the dash itself (no free post-landing grace), and scarce `SHIELD` recovery cores keep every run tense and booth lines moving.
 - **4 tempo tracks with separate rankings**: `CHILL` (108→116 BPM), `GROOVE` (128→138 BPM), `RUSH` (148→158 BPM), and `OVERDRIVE` (168→180 BPM) — each with its own procedural synth composition, boss arrangement, and dedicated leaderboard tab.
@@ -46,7 +46,7 @@ The production bundle in `dist/` uses relative paths (`base: './'`) and requires
 - `src/ui/boardView.ts` — Dedicated TV / second-monitor ranking view (`?mode=board`).
 - `src/ui/card.ts` — Offline Canvas PNG achievement card & local QR receipt generator.
 - `src/main.ts` — Mode router, booth HUD, mobile landscape gate, and finish flow.
-- `tests/booth.test.mjs` — 28 dependency-free automated tests (`node:test` + Vite's bundled `esbuild`) verifying persistence recovery, cross-tab sync, fairness, timing, audio lifecycle, and build licensing.
+- `tests/booth.test.mjs` — 29 dependency-free automated tests (`node:test` + Vite's bundled `esbuild`) verifying persistence recovery, cross-tab sync, fairness, timing, boss spawn telegraph & arrival grace, audio lifecycle, and build licensing.
 
 ## AI-Powered Workflow Story (JetBrains Junie CLI)
 See [AI_SHOWCASE.md](./AI_SHOWCASE.md) for the full audit, `--review`, remediation, and real prompt-usage breakdown built with JetBrains Junie CLI (`Junie 26.12.2`).

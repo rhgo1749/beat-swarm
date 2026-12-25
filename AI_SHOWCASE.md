@@ -60,6 +60,7 @@ All checks below were executed directly after commit `c5d38b6`:
 - **Headless Chromium Mobile Landscape Gate Check**: **PASS** — portrait mobile blocks game start, landscape unlocks cleanly, rotating mid-run pauses the round clock (`1:27` held steady), 0 JS exceptions.
 - **Headless Chromium Multilingual Pixel-Font & Dual-Screen Check**: **PASS** — offline bundled fonts (`Press Start 2P`, `Galmuri11`, `DotGothic16`, `Fusion Pixel 12px Proportional SC/TC`) rendered Latin, Korean, Japanese, and Chinese callsigns identically on both the game HUD and `?mode=board` TV view with 0 JS exceptions.
 - **Simulation Invariant Probes**: **PASS** across 4-tempo countdown durations (`108 / 128 / 148 / 168 BPM`), identical `5`-dash arena span across 7 desktop/mobile viewports, landing shockwave radii, power-up defenses, enemy arena clamping, and 90-second music phase transitions.
+- **Post-Pass Fairness Update (`56bb92e`)**: Added a 3-second 12 o'clock boss spawn telegraph (`52–55s`) plus 1.0-second arrival contact grace in `src/game/engine.ts` and a 29th regression test in `tests/booth.test.mjs` — current `main` runs **29 / 29 PASS** (`npm run typecheck && npm test && npm run build`).
 
 ---
 

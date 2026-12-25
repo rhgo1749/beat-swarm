@@ -462,7 +462,7 @@ export class BeatSwarmEngine {
       const rawDt = (ts - this.lastTs) / 1000;
       this.lastTs = ts;
       const dt = Math.min(0.05, Math.max(0.001, rawDt));
-      this.update(dt);
+      this.update(dt, Math.max(0, rawDt));
       this.render();
       this.rafId = window.requestAnimationFrame(tick);
     };
@@ -595,6 +595,7 @@ export class BeatSwarmEngine {
 
   public startRun(tempo?: TempoId, withCountdown = false): void {
     if (tempo) this.tempo = tempo;
+    this.lastTs = performance.now();
     this.beat.unlock();
     this.beat.reset(this.tempo);
 
@@ -646,6 +647,7 @@ export class BeatSwarmEngine {
     this.goodCount = 0;
     this.offCount = 0;
 
+    this.nextEntityId = 1;
     this.spawnTimer = 0.4;
     this.coreTimer = 7.5;
     this.bossSpawned = false;
@@ -886,7 +888,7 @@ export class BeatSwarmEngine {
     return 'intro';
   }
 
-  private update(dt: number): void {
+  private update(dt: number, clockDt = dt): void {
     if (this.orientationBlocked) return;
     this.ambientTime += dt;
     this.beatPulseVisual = Math.max(0, this.beatPulseVisual - dt * 3.4);
@@ -894,7 +896,8 @@ export class BeatSwarmEngine {
 
     if (this.mode === 'countdown') {
       const beatSec = this.countdownBeatDuration;
-      this.countdownBeats = Math.max(0, this.countdownBeats - dt / beatSec);
+      const countdownRemaining = this.countdownSec;
+      this.countdownBeats = Math.max(0, this.countdownBeats - clockDt / beatSec);
       this.countdownSec = this.countdownBeats * beatSec;
       const currentStep = Math.ceil(this.countdownBeats);
       if (currentStep > 0 && currentStep < this.lastCountdownStep) {
@@ -911,11 +914,15 @@ export class BeatSwarmEngine {
         this.beatPulseVisual = 1;
         this.beat.reset(this.tempo);
         this.beat.playCountdownTick(0);
-        this.elapsedSec = 0;
+        this.elapsedSec = Math.min(ROUND_DURATION_SEC, Math.max(0, clockDt - countdownRemaining));
         this.spawnTimer = 0.4;
         this.invulnSec = 0.5;
         this.lastActionBeat = -999;
         this.pendingTurnBeat = null;
+        if (this.elapsedSec >= ROUND_DURATION_SEC) {
+          this.finishRun(true);
+          return;
+        }
       }
       this.emitHud();
       return;
@@ -934,10 +941,16 @@ export class BeatSwarmEngine {
     }
 
     // Keep beat clock running through hitstop so music & timing stay hardware-locked
-    const { beatFired, beatIndex } = this.beat.step(dt, this.phase === 'FEVER BOSS', this.getMusicSection());
+    const { beatFired, beatIndex } = this.beat.step(clockDt, this.phase === 'FEVER BOSS', this.getMusicSection());
     if (beatFired) {
       this.beatPulseVisual = 1;
       this.pendingTurnBeat = beatIndex;
+    }
+
+    this.elapsedSec = Math.min(ROUND_DURATION_SEC, this.elapsedSec + clockDt);
+    if (this.elapsedSec >= ROUND_DURATION_SEC) {
+      this.finishRun(true);
+      return;
     }
 
     if (this.hitstopSec > 0) {
@@ -945,7 +958,6 @@ export class BeatSwarmEngine {
       return;
     }
 
-    this.elapsedSec += dt;
     this.goSec = Math.max(0, this.goSec - dt);
     this.invulnSec = Math.max(0, this.invulnSec - dt);
     this.hitInvulnSec = Math.max(0, this.hitInvulnSec - dt);
@@ -973,11 +985,6 @@ export class BeatSwarmEngine {
       }
     }
 
-    // Round clear check
-    if (this.elapsedSec >= ROUND_DURATION_SEC) {
-      this.finishRun(true);
-      return;
-    }
 
     // Execute queued dash & enemy beat turn once hitstop finishes
     if (this.pendingTurnBeat !== null) {

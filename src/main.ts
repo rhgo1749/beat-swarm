@@ -7,7 +7,7 @@ import '@fontsource/dotgothic16/400.css';
 import '@fontsource/fusion-pixel-12px-proportional-sc/400.css';
 import '@fontsource/fusion-pixel-12px-proportional-tc/400.css';
 import './styles.css';
-import { TEMPO_ORDER, TEMPOS } from './game/constants';
+import { MAX_LEADERBOARD_ENTRIES_PER_TEMPO, TEMPO_ORDER, TEMPOS } from './game/constants';
 import { BeatSwarmEngine } from './game/engine';
 import type { CoreKind, HudSnapshot, LeaderboardEntry, RunSummary, TempoId } from './game/types';
 import {
@@ -34,6 +34,10 @@ function formatClock(sec: number): string {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function formatStat(value: unknown): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
 }
 
 function renderRankRows(
@@ -70,13 +74,14 @@ function renderRankRows(
     if (idx === 0) classes.push('top1');
     if (highlightId && e.id === highlightId) classes.push('highlight');
     const botTag = e.isBot ? `<span class="rank-tag">BOT</span>` : '';
-    const script = detectNameScript(e.callsign);
+    const callsign = typeof e.callsign === 'string' ? e.callsign : '—';
+    const script = detectNameScript(callsign);
     rows.push(`
       <div class="${classes.join(' ')}">
         <span class="rank-num">#${idx + 1}</span>
-        <span class="rank-name"><span class="rank-callsign" data-script="${script}">${escapeHtml(e.callsign)}</span>${botTag}</span>
-        <span class="rank-meta" style="text-align:right">${e.onBeatPct}%</span>
-        <span class="rank-score" style="text-align:right">${e.score.toLocaleString('en-US')}</span>
+        <span class="rank-name"><span class="rank-callsign" data-script="${script}">${escapeHtml(callsign)}</span>${botTag}</span>
+        <span class="rank-meta" style="text-align:right">${formatStat(e.onBeatPct)}%</span>
+        <span class="rank-score" style="text-align:right">${formatStat(e.score)}</span>
       </div>
     `);
   }
@@ -423,18 +428,22 @@ function mountGameView(root: HTMLElement, store: BoothRankingStore): void {
   const engine = new BeatSwarmEngine(canvas, {
     onHud: applyHud,
     onLiveBroadcast: (snap) => {
-      store.broadcastLive({
-        active: snap.mode === 'playing',
-        tempo: snap.tempo,
-        score: snap.score,
-        combo: snap.combo,
-        kills: snap.kills,
-        remainingSec: snap.remainingSec,
-        phase: snap.phase,
-        bpm: snap.bpm,
-        hp: snap.hp,
-        maxHp: snap.maxHp,
-      });
+      try {
+        store.broadcastLive({
+          active: snap.mode === 'playing',
+          tempo: snap.tempo,
+          score: snap.score,
+          combo: snap.combo,
+          kills: snap.kills,
+          remainingSec: snap.remainingSec,
+          phase: snap.phase,
+          bpm: snap.bpm,
+          hp: snap.hp,
+          maxHp: snap.maxHp,
+        });
+      } catch {
+        // A failed booth channel must not interrupt the game loop.
+      }
     },
     onFinish: (summary) => {
       latestSummary = summary;
@@ -595,11 +604,12 @@ function mountGameView(root: HTMLElement, store: BoothRankingStore): void {
     callsignInput.value = res.entry.callsign;
     callsignInput.disabled = true;
     nameInputWrap.classList.add('is-saved');
-    namePrompt.textContent = '✓';
+    namePrompt.textContent = store.hasPendingWrites() || savedRank > MAX_LEADERBOARD_ENTRIES_PER_TEMPO ? '!' : '✓';
     syncInputScript();
     statRank.textContent = `#${savedRank}`;
     btnSave.disabled = true;
-    btnSave.textContent = `SAVED (#${savedRank})`;
+    btnSave.textContent = savedRank > MAX_LEADERBOARD_ENTRIES_PER_TEMPO ? `OUTSIDE TOP 50 (#${savedRank})` :
+      store.hasPendingWrites() ? 'TEMPORARY — STORAGE UNAVAILABLE' : `SAVED (#${savedRank})`;
     renderRankRows(finishRankList, store.loadAll(latestSummary.tempo), res.entry.id, true);
     refreshTitleBoard();
     void renderAchievementCard(receiptCanvas, latestSummary, res.entry.callsign, savedRank, savedEntry);
@@ -611,6 +621,7 @@ function mountGameView(root: HTMLElement, store: BoothRankingStore): void {
   });
 
   store.subscribe((msg) => {
+    if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'board-updated' || msg.type === 'saved') {
       refreshTitleBoard();
     }

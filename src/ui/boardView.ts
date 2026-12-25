@@ -1,6 +1,6 @@
 import { TEMPO_ORDER, TEMPOS } from '../game/constants';
 import type { LeaderboardEntry, LiveStatusPacket, TempoId } from '../game/types';
-import { BoothRankingStore, detectNameScript, isValidTempo, loadPreferredTempo } from '../ranking/store';
+import { BoothRankingStore, detectNameScript, isValidTempo, loadPreferredTempo, MAX_JSON_LENGTH } from '../ranking/store';
 
 function escapeHtml(text: string): string {
   return text
@@ -8,6 +8,27 @@ function escapeHtml(text: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isLivePacket(value: unknown): value is LiveStatusPacket {
+  if (!value || typeof value !== 'object') return false;
+  const packet = value as Partial<LiveStatusPacket>;
+  return packet.type === 'live' && typeof packet.active === 'boolean' && isValidTempo(packet.tempo) &&
+    (packet.phase === 'WARM-UP' || packet.phase === 'SWARM RUSH' || packet.phase === 'FEVER BOSS') &&
+    [packet.score, packet.combo, packet.kills, packet.remainingSec, packet.bpm, packet.hp, packet.maxHp, packet.updatedAt]
+      .every(finiteNumber);
+}
+
+function badgeText(value: unknown): string {
+  return typeof value === 'string' ? escapeHtml(value) : '—';
+}
+
+function formatStat(value: unknown): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
 }
 
 /**
@@ -137,13 +158,14 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
             </div>
           `;
         }
-        const script = detectNameScript(entry.callsign);
+        const callsign = typeof entry.callsign === 'string' ? entry.callsign : '—';
+        const script = detectNameScript(callsign);
         return `
           <div class="podium-card ${cls}">
-            <div class="podium-rank" style="color:${rankColor}">#${idx + 1} ${entry.isBot ? '· CPU' : `· ${entry.badge}`}</div>
-            <div class="podium-name" data-script="${script}">${escapeHtml(entry.callsign)}</div>
-            <div class="podium-score">${entry.score.toLocaleString('en-US')}</div>
-            <div class="rank-meta">${entry.onBeatPct}% BEAT · ${entry.maxCombo} COMBO · ${entry.kills} KILLS</div>
+            <div class="podium-rank" style="color:${rankColor}">#${idx + 1} ${entry.isBot ? '· CPU' : `· ${badgeText(entry.badge)}`}</div>
+            <div class="podium-name" data-script="${script}">${escapeHtml(callsign)}</div>
+            <div class="podium-score">${formatStat(entry.score)}</div>
+            <div class="rank-meta">${formatStat(entry.onBeatPct)}% BEAT · ${formatStat(entry.maxCombo)} COMBO · ${formatStat(entry.kills)} KILLS</div>
           </div>
         `;
       })
@@ -159,16 +181,17 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
       .map((e, i) => {
         const isNew = e.id === highlightId;
         const botTag = e.isBot ? `<span class="rank-tag">BOT</span>` : '';
-        const script = detectNameScript(e.callsign);
+        const callsign = typeof e.callsign === 'string' ? e.callsign : '—';
+        const script = detectNameScript(callsign);
         return `
           <tr class="${isNew ? 'is-new' : ''}">
             <td>#${i + 1}</td>
-            <td><span class="board-callsign" data-script="${script}">${escapeHtml(e.callsign)}</span>${botTag}</td>
-            <td class="num" style="color:var(--gold);font-family:var(--mono)">${e.score.toLocaleString('en-US')}</td>
-            <td class="num" style="color:var(--sky-bright);font-family:var(--mono)">${e.onBeatPct}%</td>
-            <td class="num" style="font-family:var(--mono)">${e.maxCombo}</td>
-            <td class="num" style="font-family:var(--mono)">${e.kills}</td>
-            <td style="font-family:var(--mono);font-size:12px">${e.cleared ? 'CLEAR · ' : ''}${e.badge}</td>
+            <td><span class="board-callsign" data-script="${script}">${escapeHtml(callsign)}</span>${botTag}</td>
+            <td class="num" style="color:var(--gold);font-family:var(--mono)">${formatStat(e.score)}</td>
+            <td class="num" style="color:var(--sky-bright);font-family:var(--mono)">${formatStat(e.onBeatPct)}%</td>
+            <td class="num" style="font-family:var(--mono)">${formatStat(e.maxCombo)}</td>
+            <td class="num" style="font-family:var(--mono)">${formatStat(e.kills)}</td>
+            <td style="font-family:var(--mono);font-size:12px">${e.cleared ? 'CLEAR · ' : ''}${badgeText(e.badge)}</td>
           </tr>
         `;
       })
@@ -197,14 +220,20 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
   };
 
   store.subscribe((msg) => {
+    if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'live') {
+      if (!isLivePacket(msg)) return;
+      const newRun = !lastLive?.active || Date.now() - lastLive.updatedAt > 2500;
       const changedTempo = lastLive?.tempo !== msg.tempo;
       lastLive = msg;
       renderLive();
-      if (msg.active && changedTempo) {
+      if (msg.active && (newRun || changedTempo)) {
         setActiveTempo(msg.tempo);
       }
     } else if (msg.type === 'saved') {
+      if (!msg.entry || typeof msg.entry !== 'object' || typeof msg.entry.id !== 'string' ||
+        !isValidTempo(msg.entry.tempo) || typeof msg.entry.callsign !== 'string' ||
+        !finiteNumber(msg.entry.score) || !finiteNumber(msg.rank)) return;
       highlightId = msg.entry.id;
       setActiveTempo(msg.entry.tempo);
       showToast(
@@ -214,7 +243,7 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
         highlightId = null;
         renderTable();
       }, 6000);
-    } else {
+    } else if (msg.type === 'board-updated') {
       renderTable();
     }
   });
@@ -274,8 +303,9 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
     const file = fileInput.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_JSON_LENGTH) throw new RangeError('JSON file is too large');
       const count = store.importJson(await file.text());
-      showToast(`IMPORTED ${count} ENTRIES`);
+      showToast(store.hasPendingWrites() ? 'IMPORT TEMPORARY — STORAGE UNAVAILABLE' : `IMPORTED ${count} ENTRIES`);
       renderTable();
     } catch {
       showToast('INVALID JSON FILE');
@@ -286,7 +316,7 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
 
   root.querySelector('#btn-reset-today')?.addEventListener('click', () => {
     store.clearToday(activeTempo);
-    showToast(`${TEMPOS[activeTempo].label} TODAY CLEARED`);
+    showToast(store.hasPendingWrites() ? 'CLEAR TEMPORARY — STORAGE UNAVAILABLE' : `${TEMPOS[activeTempo].label} TODAY CLEARED`);
     renderTable();
   });
 
@@ -304,7 +334,7 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
     resetArmed = false;
     btnResetAll.textContent = 'RESET ALL';
     store.clearAll(true);
-    showToast('RESET TO DEFAULTS');
+    showToast(store.hasPendingWrites() ? 'RESET TEMPORARY — STORAGE UNAVAILABLE' : 'RESET TO DEFAULTS');
     renderTable();
   });
 

@@ -31,6 +31,7 @@ export function loadPreferredTempo(): TempoId {
 }
 
 export function savePreferredTempo(tempo: TempoId): void {
+  if (!isValidTempo(tempo)) return;
   try {
     localStorage.setItem(TEMPO_KEY, tempo);
   } catch {
@@ -41,20 +42,27 @@ export function savePreferredTempo(tempo: TempoId): void {
 export type NameScript = 'en' | 'ko' | 'ja' | 'zh';
 
 export function detectNameScript(text: string): NameScript {
-  if (/\p{Script=Hangul}/u.test(text)) return 'ko';
-  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
-  if (/\p{Script=Han}/u.test(text)) return 'zh';
+  const normalized = text.normalize('NFKC');
+  if (/\p{Script=Hangul}/u.test(normalized)) return 'ko';
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}\u30FC]/u.test(normalized)) return 'ja';
+  if (/\p{Script=Han}/u.test(normalized)) return 'zh';
+  if (/\u30FB/u.test(normalized)) return 'ja';
   return 'en';
 }
 
-export function sanitizeCallsign(raw: string): string {
+function normalizeCallsign(raw: string): string {
   const cleaned = raw
+    .normalize('NFKC')
+    .toUpperCase()
     .normalize('NFC')
-    .replace(/[^A-Za-z0-9 _\-\u00B7\u30FB\u30FC\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu, '')
+    .replace(/[^\p{Script=Latin}0-9 _\-\u00B7\u30FB\u30FC\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
-  const sliced = Array.from(cleaned).slice(0, 12).join('');
-  return sliced.replace(/[a-z]/g, (ch) => ch.toUpperCase()) || suggestCallsign();
+  return Array.from(cleaned).slice(0, 12).join('').trim();
+}
+
+export function sanitizeCallsign(raw: string): string {
+  return normalizeCallsign(raw) || suggestCallsign();
 }
 
 export function suggestCallsign(): string {
@@ -139,26 +147,66 @@ function capPerTempo(entries: LeaderboardEntry[]): LeaderboardEntry[] {
   return out;
 }
 
-function isValidEntry(value: unknown): value is LeaderboardEntry {
-  if (!value || typeof value !== 'object') return false;
+export const MAX_JSON_LENGTH = 5 * 1024 * 1024;
+const MESSAGE_KEY = 'beat-swarm.message.v1';
+
+function isValidDateKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+function normalizeEntry(value: unknown): LeaderboardEntry | null {
+  if (!value || typeof value !== 'object') return null;
   const e = value as Partial<LeaderboardEntry>;
-  return (
-    typeof e.id === 'string' &&
-    isValidTempo(e.tempo) &&
-    typeof e.callsign === 'string' &&
-    typeof e.score === 'number' &&
-    Number.isFinite(e.score) &&
-    typeof e.kills === 'number' &&
-    typeof e.maxCombo === 'number' &&
-    typeof e.onBeatPct === 'number' &&
-    typeof e.createdAt === 'number' &&
-    typeof e.dateKey === 'string'
-  );
+  if (
+    typeof e.id !== 'string' || !e.id.trim() || e.id.length > 128 ||
+    !isValidTempo(e.tempo) || typeof e.callsign !== 'string' ||
+    !Number.isSafeInteger(e.score) || e.score! < 0 ||
+    !Number.isSafeInteger(e.kills) || e.kills! < 0 ||
+    !Number.isSafeInteger(e.maxCombo) || e.maxCombo! < 0 ||
+    typeof e.onBeatPct !== 'number' || !Number.isFinite(e.onBeatPct) || e.onBeatPct < 0 || e.onBeatPct > 100 ||
+    typeof e.cleared !== 'boolean' ||
+    (e.badge !== 'CROWN' && e.badge !== 'RHYTHM' && e.badge !== 'SLAYER' && e.badge !== 'ROOKIE') ||
+    typeof e.createdAt !== 'number' || !Number.isFinite(e.createdAt) || !Number.isFinite(new Date(e.createdAt).getTime()) ||
+    !isValidDateKey(e.dateKey) ||
+    (e.isBot !== undefined && typeof e.isBot !== 'boolean')
+  ) return null;
+  const callsign = normalizeCallsign(e.callsign);
+  if (!callsign) return null;
+  return {
+    id: e.id,
+    tempo: e.tempo,
+    callsign,
+    score: e.score!,
+    kills: e.kills!,
+    maxCombo: e.maxCombo!,
+    onBeatPct: e.onBeatPct,
+    cleared: e.cleared,
+    badge: e.badge,
+    createdAt: e.createdAt,
+    dateKey: e.dateKey,
+    ...(e.isBot === undefined ? {} : { isBot: e.isBot }),
+  };
+}
+
+function normalizeEntries(values: unknown[], legacy = false): LeaderboardEntry[] {
+  const byId = new Map<string, LeaderboardEntry>();
+  for (const value of values) {
+    const candidate = legacy && value && typeof value === 'object' && !('tempo' in value)
+      ? { ...value, tempo: 'groove' }
+      : value;
+    const entry = normalizeEntry(candidate);
+    if (entry) byId.set(entry.id, entry);
+  }
+  return Array.from(byId.values());
 }
 
 export class BoothRankingStore {
   private channel: BroadcastChannel | null = null;
   private listeners = new Set<(msg: BoothMessage) => void>();
+  private pendingEntries: LeaderboardEntry[] | null = null;
+  private messageSequence = 0;
 
   constructor() {
     if (typeof BroadcastChannel !== 'undefined') {
@@ -176,6 +224,18 @@ export class BoothRankingStore {
       window.addEventListener('storage', (ev) => {
         if (ev.key === STORAGE_KEY) {
           this.listeners.forEach((fn) => fn({ type: 'board-updated', updatedAt: Date.now() }));
+        } else if (ev.key === MESSAGE_KEY && ev.newValue && ev.newValue.length <= 16384) {
+          try {
+            const packet: unknown = JSON.parse(ev.newValue);
+            if (packet && typeof packet === 'object' && 'message' in packet) {
+              const msg = (packet as { message: BoothMessage }).message;
+              if (msg && (msg.type === 'live' || msg.type === 'saved' || msg.type === 'board-updated')) {
+                this.listeners.forEach((fn) => fn(msg));
+              }
+            }
+          } catch {
+            // Ignore malformed cross-tab messages.
+          }
         }
       });
     }
@@ -192,26 +252,38 @@ export class BoothRankingStore {
       ...packet,
       updatedAt: Date.now(),
     };
-    this.channel?.postMessage(msg);
+    this.broadcast(msg);
+  }
+
+  public hasPendingWrites(): boolean {
+    return this.pendingEntries !== null;
   }
 
   public loadAll(tempo?: TempoId): LeaderboardEntry[] {
+    const select = (entries: LeaderboardEntry[]) =>
+      (tempo === undefined ? entries : sortEntries(entries.filter((e) => e.tempo === tempo))).map((e) => ({ ...e }));
+    if (this.pendingEntries) return select(this.pendingEntries);
+
+    let raw: string | null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) {
-        const migrated = this.migrateLegacy();
-        const seeded = [...createAllBotSeeds(), ...migrated];
-        const capped = capPerTempo(seeded);
-        this.persist(capped);
-        return tempo ? sortEntries(capped.filter((e) => e.tempo === tempo)) : capped;
-      }
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      const valid = parsed.filter(isValidEntry);
-      return tempo ? sortEntries(valid.filter((e) => e.tempo === tempo)) : valid;
+      raw = localStorage.getItem(STORAGE_KEY);
     } catch {
-      const fallback = createAllBotSeeds();
-      return tempo ? sortEntries(fallback.filter((e) => e.tempo === tempo)) : fallback;
+      this.pendingEntries = createAllBotSeeds();
+      return select(this.pendingEntries);
+    }
+    if (raw === null) {
+      const seeded = normalizeEntries([...createAllBotSeeds(), ...this.migrateLegacy()]);
+      const capped = capPerTempo(seeded);
+      this.persist(capped);
+      return select(capped);
+    }
+    try {
+      if (raw.length > MAX_JSON_LENGTH) return select(createAllBotSeeds());
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return select(createAllBotSeeds());
+      return select(capPerTempo(normalizeEntries(parsed)));
+    } catch {
+      return select(createAllBotSeeds());
     }
   }
 
@@ -221,6 +293,9 @@ export class BoothRankingStore {
   }
 
   public previewRank(tempo: TempoId, score: number): number {
+    if (!isValidTempo(tempo) || !Number.isFinite(score) || score < 0 || score > Number.MAX_SAFE_INTEGER) {
+      throw new RangeError('Invalid tempo or score');
+    }
     const all = this.loadAll(tempo);
     let rank = 1;
     for (const entry of all) {
@@ -230,11 +305,15 @@ export class BoothRankingStore {
   }
 
   public saveRun(callsignRaw: string, summary: RunSummary): { entry: LeaderboardEntry; rank: number } {
-    const entry: LeaderboardEntry = {
-      id: `run-${summary.tempo}-${summary.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+    if (!isValidTempo(summary.tempo) || !Number.isFinite(summary.score) || summary.score < 0) {
+      throw new RangeError('Invalid run summary');
+    }
+    const baseId = `run-${summary.tempo}-${summary.timestamp}-${Math.random().toString(36).slice(2, 7)}`;
+    const entry = normalizeEntry({
+      id: baseId,
       tempo: summary.tempo,
       callsign: sanitizeCallsign(callsignRaw),
-      score: Math.max(0, Math.round(summary.score)),
+      score: Math.round(summary.score),
       kills: summary.kills,
       maxCombo: summary.maxCombo,
       onBeatPct: summary.onBeatPct,
@@ -242,24 +321,31 @@ export class BoothRankingStore {
       badge: computeBadge(summary),
       createdAt: summary.timestamp,
       dateKey: todayDateKey(new Date(summary.timestamp)),
-    };
+    });
+    if (!entry) throw new RangeError('Invalid run summary');
+    const all = this.loadAll();
+    for (let suffix = 1; all.some((e) => e.id === entry.id); suffix += 1) entry.id = `${baseId}-${suffix}`;
 
-    const next = capPerTempo([...this.loadAll(), entry]);
+    const sorted = sortEntries([...all.filter((e) => e.tempo === entry.tempo), entry]);
+    const rank = sorted.findIndex((e) => e.id === entry.id) + 1;
+    const next = capPerTempo([...all, entry]);
     this.persist(next);
-    const rank = sortEntries(next.filter((e) => e.tempo === entry.tempo)).findIndex((e) => e.id === entry.id) + 1;
 
-    this.channel?.postMessage({ type: 'saved', entry, rank } satisfies BoothMessage);
-    this.channel?.postMessage({ type: 'board-updated', updatedAt: Date.now() } satisfies BoothMessage);
+    if (!this.hasPendingWrites()) {
+      if (rank <= MAX_LEADERBOARD_ENTRIES_PER_TEMPO) this.broadcast({ type: 'saved', entry, rank });
+      this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
+    }
     return { entry, rank };
   }
 
   public clearAll(keepBots = false): void {
     const next = keepBots ? createAllBotSeeds() : [];
     this.persist(next);
-    this.channel?.postMessage({ type: 'board-updated', updatedAt: Date.now() } satisfies BoothMessage);
+    if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
   }
 
   public clearToday(tempo?: TempoId): void {
+    if (tempo !== undefined && !isValidTempo(tempo)) throw new RangeError('Invalid tempo');
     const today = todayDateKey();
     const next = this.loadAll().filter((e) => {
       if (e.dateKey !== today) return true;
@@ -267,7 +353,7 @@ export class BoothRankingStore {
       return false;
     });
     this.persist(next);
-    this.channel?.postMessage({ type: 'board-updated', updatedAt: Date.now() } satisfies BoothMessage);
+    if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
   }
 
   public exportJson(): string {
@@ -283,57 +369,61 @@ export class BoothRankingStore {
   }
 
   public importJson(jsonText: string): number {
+    if (jsonText.length > MAX_JSON_LENGTH) throw new RangeError('JSON file is too large');
     const parsed: unknown = JSON.parse(jsonText);
     const arr = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown[] }).entries)
         ? (parsed as { entries: unknown[] }).entries
-        : [];
-    const normalized = arr
-      .map((item) => {
-        if (item && typeof item === 'object' && !('tempo' in item)) {
-          return { ...(item as object), tempo: 'groove' };
-        }
-        return item;
-      })
-      .filter(isValidEntry);
+        : null;
+    if (!arr) throw new TypeError('Invalid ranking JSON');
+    const normalized = normalizeEntries(arr, true);
+    if (!normalized.length) return 0;
     const mergedById = new Map<string, LeaderboardEntry>();
     for (const e of [...this.loadAll(), ...normalized]) {
       mergedById.set(e.id, e);
     }
     const next = capPerTempo(Array.from(mergedById.values()));
     this.persist(next);
-    this.channel?.postMessage({ type: 'board-updated', updatedAt: Date.now() } satisfies BoothMessage);
-    return normalized.length;
+    if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
+    const importedIds = new Set(normalized.map((e) => e.id));
+    return next.filter((e) => importedIds.has(e.id)).length;
   }
 
   private migrateLegacy(): LeaderboardEntry[] {
     try {
       const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
-      if (!legacyRaw) return [];
+      if (!legacyRaw || legacyRaw.length > MAX_JSON_LENGTH) return [];
       const parsed: unknown = JSON.parse(legacyRaw);
       if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((e): e is Omit<LeaderboardEntry, 'tempo'> => {
-          return (
-            !!e &&
-            typeof e === 'object' &&
-            typeof (e as LeaderboardEntry).id === 'string' &&
-            !(e as LeaderboardEntry).isBot &&
-            typeof (e as LeaderboardEntry).score === 'number'
-          );
-        })
-        .map((e) => ({ ...e, tempo: 'groove' as const }));
+      return normalizeEntries(parsed.filter((e) => e && typeof e === 'object' && !e.isBot), true);
     } catch {
       return [];
+    }
+  }
+
+  private broadcast(message: BoothMessage): void {
+    if (this.channel) {
+      try {
+        this.channel.postMessage(message);
+        return;
+      } catch {
+        this.channel = null;
+      }
+    }
+    try {
+      localStorage.setItem(MESSAGE_KEY, JSON.stringify({ message, sequence: ++this.messageSequence }));
+    } catch {
+      // Storage may also be unavailable in restricted kiosk modes.
     }
   }
 
   private persist(entries: LeaderboardEntry[]): void {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+      this.pendingEntries = null;
     } catch {
-      // Ignore quota errors
+      this.pendingEntries = entries.map((e) => ({ ...e }));
     }
   }
 }

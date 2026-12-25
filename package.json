@@ -1,0 +1,27 @@
+{
+  "name": "beat-swarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "90-second visual-first rhythm survivor mini-game built for offline esports event booths with dual-screen live ranking.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/dotgothic16": "^5.3.2",
+    "@fontsource/fusion-pixel-12px-proportional-sc": "^5.3.1",
+    "@fontsource/fusion-pixel-12px-proportional-tc": "^5.3.1",
+    "@fontsource/galmuri11": "^5.2.1",
+    "@fontsource/press-start-2p": "^5.3.1",
+    "@fontsource/silkscreen": "^5.3.1",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

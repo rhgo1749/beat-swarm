@@ -768,3 +768,34 @@ test('starting again clears prior run state and reseeds enemy IDs', () => {
   assert.equal(live.score, 0);
   assert.equal(live.remainingSec, 90);
 });
+
+test('boss spawn telegraphs 3 seconds early and grants arrival grace to avoid blindside hits', () => {
+  const { engine } = engineAt();
+  engine.startRun('groove');
+  engine.enemies = [];
+  engine.elapsedSec = game.FEVER_START_SEC - 3.5;
+  engine.update(0.05);
+  assert.equal(engine.bossWarningShown, false);
+  assert.equal(engine.bossSpawned, false);
+  assert.equal(engine.getBossTelegraphRemainingSec(), 0);
+
+  // Enter the 3-second telegraph window
+  engine.elapsedSec = game.FEVER_START_SEC - 2.0;
+  engine.update(0.05);
+  assert.equal(engine.bossWarningShown, true);
+  assert.equal(engine.bossSpawned, false);
+  assert.ok(engine.getBossTelegraphRemainingSec() > 1.5);
+
+  // Stand directly on the 12 o'clock boss spawn point right as the boss drops
+  const spawnPt = engine.getBossSpawnPoint();
+  engine.px = spawnPt.x;
+  engine.py = spawnPt.y;
+  const hpBefore = engine.hp;
+  engine.elapsedSec = game.FEVER_START_SEC - 0.01;
+  engine.update(0.05);
+  assert.equal(engine.bossSpawned, true);
+  const boss = engine.enemies.find((e) => e.kind === 'boss');
+  assert.ok(boss, 'boss should spawn at FEVER_START_SEC');
+  assert.ok((boss.arriveGraceSec ?? 0) > 0.5, 'boss should spawn with arrival grace');
+  assert.equal(engine.hp, hpBefore, 'player standing on spawn point must not take instant blindside contact damage');
+});

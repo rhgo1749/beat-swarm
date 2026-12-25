@@ -37,6 +37,8 @@ const CORE_STYLES: Record<CoreKind, { accent: string; fill: string; glow: string
 
 const MUSIC_RISE_LEAD_SEC = 15;
 const MUSIC_OUTRO_SEC = 4;
+const BOSS_TELEGRAPH_LEAD_SEC = 3.0;
+const BOSS_SPAWN_GRACE_SEC = 1.0;
 const ORBIT_BLADE_RADIUS = 14;
 const DASHER_ZONE_RADIUS = 56;
 const SIMULATION_STEP_SEC = 1 / 60;
@@ -423,6 +425,7 @@ export class BeatSwarmEngine {
   private nextEntityId = 1;
   private spawnTimer = 0;
   private coreTimer = 7.5;
+  private bossWarningShown = false;
   private bossSpawned = false;
   private bossEnraged = false;
   private bossBeatCount = 0;
@@ -674,6 +677,7 @@ export class BeatSwarmEngine {
     this.nextEntityId = 1;
     this.spawnTimer = 0.4;
     this.coreTimer = 7.5;
+    this.bossWarningShown = false;
     this.bossSpawned = false;
     this.bossEnraged = false;
     this.bossBeatCount = 0;
@@ -1007,6 +1011,12 @@ export class BeatSwarmEngine {
       if (this.phase !== 'SWARM RUSH') {
         this.phase = 'SWARM RUSH';
         this.spawnFloater(this.px, this.py - 72, 'SWARM RUSH!', COLORS.skyBright, 22);
+      }
+      if (!this.bossWarningShown && this.elapsedSec >= FEVER_START_SEC - BOSS_TELEGRAPH_LEAD_SEC) {
+        this.bossWarningShown = true;
+        const pt = this.getBossSpawnPoint();
+        this.spawnFloater(pt.x, pt.y + 62, '⚠ BOSS INCOMING!', COLORS.coral, 22);
+        this.shakeMag = Math.max(this.shakeMag, 4);
       }
     }
 
@@ -1446,12 +1456,25 @@ export class BeatSwarmEngine {
     }
   }
 
+  private getBossSpawnPoint(): { x: number; y: number } {
+    const b = this.getArenaBounds();
+    return {
+      x: (b.left + b.right) / 2,
+      y: b.top + 98,
+    };
+  }
+
+  private getBossTelegraphRemainingSec(): number {
+    if (this.mode !== 'playing' || this.bossSpawned) return 0;
+    const remaining = FEVER_START_SEC - this.elapsedSec;
+    if (remaining <= 0 || remaining > BOSS_TELEGRAPH_LEAD_SEC) return 0;
+    return remaining;
+  }
+
   private spawnBoss(): void {
     const cfg = TEMPOS[this.tempo];
-    const b = this.getArenaBounds();
     const maxHp = Math.round(2200 * cfg.scoreMult);
-    const sx = (b.left + b.right) / 2;
-    const sy = b.top + 98;
+    const { x: sx, y: sy } = this.getBossSpawnPoint();
     this.bossEnraged = false;
     this.bossBeatCount = 0;
     this.enemies.push({
@@ -1474,7 +1497,9 @@ export class BeatSwarmEngine {
       targetX: sx,
       targetY: sy,
       angle: 0,
+      arriveGraceSec: BOSS_SPAWN_GRACE_SEC,
     });
+    this.spawnBurst(sx, sy, 24, COLORS.coral, 260);
     this.spawnFloater(sx, sy + 60, `APEX CORE • ${maxHp.toLocaleString('en-US')} HP`, COLORS.coral, 22);
   }
 
@@ -2720,6 +2745,71 @@ export class BeatSwarmEngine {
       ctx.beginPath();
       ctx.arc(w.x, w.y, w.radius, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
+    }
+
+    // Boss drop telegraph at 12 o'clock (3 seconds before spawn so players are never blindsided)
+    const bossWarnRem = this.getBossTelegraphRemainingSec();
+    if (bossWarnRem > 0) {
+      const pt = this.getBossSpawnPoint();
+      const progress = Math.max(0, Math.min(1, 1 - bossWarnRem / BOSS_TELEGRAPH_LEAD_SEC));
+      const dangerRadius = 56;
+      const pulse = 0.5 + 0.5 * Math.sin(this.ambientTime * 18);
+
+      ctx.save();
+      // Pulsing hazard fill inside boss footprint
+      const warnGrad = ctx.createRadialGradient(pt.x, pt.y, 6, pt.x, pt.y, dangerRadius);
+      warnGrad.addColorStop(0, `rgba(251, 113, 133, ${0.34 + progress * 0.28})`);
+      warnGrad.addColorStop(0.75, `rgba(239, 68, 68, ${0.18 + pulse * 0.16})`);
+      warnGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+      ctx.fillStyle = warnGrad;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, dangerRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rotating dashed outer danger boundary
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(this.ambientTime * 2.4);
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = pulse > 0.5 ? COLORS.coral : COLORS.gold;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, dangerRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // Contracting drop ring that reaches boss core radius exactly at spawn
+      const contractRadius = 42 + (1 - progress) * 74;
+      ctx.strokeStyle = COLORS.gold;
+      ctx.lineWidth = 2.5 + progress * 2;
+      ctx.globalAlpha = 0.55 + progress * 0.45;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, contractRadius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Crosshair markers at exact spawn center
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = COLORS.white;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pt.x - 12, pt.y);
+      ctx.lineTo(pt.x + 12, pt.y);
+      ctx.moveTo(pt.x, pt.y - 12);
+      ctx.lineTo(pt.x, pt.y + 12);
+      ctx.stroke();
+
+      // High-contrast warning badge + countdown
+      const countText = `BOSS IN ${Math.ceil(bossWarnRem)}`;
+      ctx.globalAlpha = 1;
+      ctx.font = '700 13px "Press Start 2P", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#040914';
+      ctx.strokeText(countText, pt.x, pt.y - dangerRadius - 14);
+      ctx.fillStyle = pulse > 0.5 ? COLORS.gold : COLORS.coral;
+      ctx.fillText(countText, pt.x, pt.y - dangerRadius - 14);
       ctx.restore();
     }
 

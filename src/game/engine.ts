@@ -39,6 +39,8 @@ const MUSIC_RISE_LEAD_SEC = 15;
 const MUSIC_OUTRO_SEC = 4;
 const ORBIT_BLADE_RADIUS = 14;
 const DASHER_ZONE_RADIUS = 56;
+const SIMULATION_STEP_SEC = 1 / 60;
+const MAX_FRAME_SIMULATION_SEC = 0.25;
 
 interface Enemy {
   id: number;
@@ -459,14 +461,28 @@ export class BeatSwarmEngine {
     if (this.rafId !== null) return;
     this.lastTs = performance.now();
     const tick = (ts: number) => {
-      const rawDt = (ts - this.lastTs) / 1000;
-      this.lastTs = ts;
-      const dt = Math.min(0.05, Math.max(0.001, rawDt));
-      this.update(dt, Math.max(0, rawDt));
+      this.advanceTo(ts);
       this.render();
       this.rafId = window.requestAnimationFrame(tick);
     };
     this.rafId = window.requestAnimationFrame(tick);
+  }
+
+  private advanceTo(ts: number): void {
+    const rawDt = Math.max(0, (ts - this.lastTs) / 1000);
+    this.lastTs = Math.max(this.lastTs, ts);
+    if (this.orientationBlocked || rawDt === 0) return;
+
+    const simulationDt = Math.min(rawDt, MAX_FRAME_SIMULATION_SEC);
+    const steps = Math.ceil(simulationDt / SIMULATION_STEP_SEC);
+    for (let i = 0; i < steps; i++) {
+      const dt = Math.min(SIMULATION_STEP_SEC, simulationDt - i * SIMULATION_STEP_SEC);
+      const wasCountdown = this.mode === 'countdown';
+      const wasActive = this.mode === 'playing' || this.mode === 'countdown';
+      this.update(dt, rawDt * (dt / simulationDt));
+      if (wasCountdown && this.mode === 'playing') break;
+      if (wasActive && this.mode !== 'playing' && this.mode !== 'countdown') break;
+    }
   }
 
   public destroy(): void {
@@ -479,8 +495,15 @@ export class BeatSwarmEngine {
 
   public setOrientationBlocked(blocked: boolean): void {
     if (this.orientationBlocked === blocked) return;
+    const now = performance.now();
+    if (blocked && (this.mode === 'playing' || this.mode === 'countdown')) this.advanceTo(now);
     this.orientationBlocked = blocked;
-    this.lastTs = performance.now();
+    this.lastTs = now;
+    if (blocked) {
+      this.beat.pause();
+    } else {
+      this.beat.resume();
+    }
   }
 
   public isMuted(): boolean {
@@ -598,6 +621,7 @@ export class BeatSwarmEngine {
     this.lastTs = performance.now();
     this.beat.unlock();
     this.beat.reset(this.tempo);
+    if (this.orientationBlocked) this.beat.pause();
 
     const beatSec = 60 / TEMPOS[this.tempo].baseBpm;
     this.mode = withCountdown ? 'countdown' : 'playing';
@@ -694,7 +718,7 @@ export class BeatSwarmEngine {
   }
 
   public triggerPulse(): void {
-    if (this.mode !== 'playing') return;
+    if (!this.acceptsInput() || this.mode !== 'playing') return;
     this.beat.unlock();
 
     const judgment: BeatJudgment = this.beat.judge();
@@ -715,6 +739,12 @@ export class BeatSwarmEngine {
     } else {
       this.queuedDash = { aimX: clamped.x, aimY: clamped.y, judgment };
     }
+  }
+
+  private acceptsInput(): boolean {
+    if (this.orientationBlocked) return false;
+    if (this.mode === 'playing') this.advanceTo(performance.now());
+    return this.mode === 'playing' || this.mode === 'countdown';
   }
 
   private executeDash(targetX: number, targetY: number, judgment: BeatJudgment): void {
@@ -896,7 +926,6 @@ export class BeatSwarmEngine {
 
     if (this.mode === 'countdown') {
       const beatSec = this.countdownBeatDuration;
-      const countdownRemaining = this.countdownSec;
       this.countdownBeats = Math.max(0, this.countdownBeats - clockDt / beatSec);
       this.countdownSec = this.countdownBeats * beatSec;
       const currentStep = Math.ceil(this.countdownBeats);
@@ -914,15 +943,11 @@ export class BeatSwarmEngine {
         this.beatPulseVisual = 1;
         this.beat.reset(this.tempo);
         this.beat.playCountdownTick(0);
-        this.elapsedSec = Math.min(ROUND_DURATION_SEC, Math.max(0, clockDt - countdownRemaining));
+        this.elapsedSec = 0;
         this.spawnTimer = 0.4;
         this.invulnSec = 0.5;
         this.lastActionBeat = -999;
         this.pendingTurnBeat = null;
-        if (this.elapsedSec >= ROUND_DURATION_SEC) {
-          this.finishRun(true);
-          return;
-        }
       }
       this.emitHud();
       return;
@@ -940,17 +965,17 @@ export class BeatSwarmEngine {
       return;
     }
 
+    this.elapsedSec = Math.min(ROUND_DURATION_SEC, this.elapsedSec + clockDt);
+    if (this.elapsedSec >= ROUND_DURATION_SEC) {
+      this.finishRun(true);
+      return;
+    }
+
     // Keep beat clock running through hitstop so music & timing stay hardware-locked
     const { beatFired, beatIndex } = this.beat.step(clockDt, this.phase === 'FEVER BOSS', this.getMusicSection());
     if (beatFired) {
       this.beatPulseVisual = 1;
       this.pendingTurnBeat = beatIndex;
-    }
-
-    this.elapsedSec = Math.min(ROUND_DURATION_SEC, this.elapsedSec + clockDt);
-    if (this.elapsedSec >= ROUND_DURATION_SEC) {
-      this.finishRun(true);
-      return;
     }
 
     if (this.hitstopSec > 0) {
@@ -996,19 +1021,27 @@ export class BeatSwarmEngine {
         this.lastActionBeat = turnBeat;
         this.executeDash(q.aimX, q.aimY, q.judgment);
       }
-      if (this.mode === 'playing') {
-        this.onBeat(turnBeat);
-      }
+      if (this.mode !== 'playing') return;
+      this.onBeat(turnBeat);
+      if (this.mode !== 'playing') return;
     }
 
     this.updatePlayer(dt);
+    if (this.mode !== 'playing') return;
     this.updateSpawners(dt);
+    if (this.mode !== 'playing') return;
     this.updateEnemies(dt);
+    if (this.mode !== 'playing') return;
     this.updateBolts(dt);
+    if (this.mode !== 'playing') return;
     this.updateHazards(dt);
+    if (this.mode !== 'playing') return;
     this.updateGems(dt);
+    if (this.mode !== 'playing') return;
     this.updateCores(dt);
+    if (this.mode !== 'playing') return;
     this.updateFx(dt);
+    if (this.mode !== 'playing') return;
 
     // HUD & live booth board broadcast
     this.emitHud();
@@ -1754,6 +1787,7 @@ export class BeatSwarmEngine {
       } else if (this.boltDistanceToPoint(b, this.px, this.py) <= PLAYER_RADIUS + b.radius - 2) {
         this.bolts.splice(i, 1);
         this.hurtPlayer();
+        if (this.mode !== 'playing') return;
       }
     }
   }
@@ -1787,6 +1821,7 @@ export class BeatSwarmEngine {
       } else if (this.invulnSec <= 0 && this.dashSec <= 0) {
         if (Math.hypot(this.px - h.x1, this.py - h.y1) <= h.radius + PLAYER_RADIUS - 5) {
           this.hurtPlayer();
+          if (this.mode !== 'playing') return;
         }
       }
     }
@@ -1916,6 +1951,7 @@ export class BeatSwarmEngine {
   }
 
   private finishRun(cleared: boolean): void {
+    if (this.mode !== 'playing') return;
     this.mode = 'finished';
     this.countdownSec = 0;
     this.goSec = 0;
@@ -3353,6 +3389,7 @@ export class BeatSwarmEngine {
   private readonly onResize = () => this.resize();
 
   private readonly onPointerMove = (ev: PointerEvent) => {
+    if (!this.acceptsInput()) return;
     const rect = this.canvas.getBoundingClientRect();
     const world = this.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
     this.pointerX = world.x;
@@ -3364,6 +3401,7 @@ export class BeatSwarmEngine {
 
   private readonly onPointerDown = (ev: PointerEvent) => {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (!this.acceptsInput()) return;
     const rect = this.canvas.getBoundingClientRect();
     const world = this.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
     this.pointerX = world.x;

@@ -16,7 +16,7 @@ A fast, zero-tutorial, 90-second **visual-first rhythm survivor** mini-game engi
   - Open `./?mode=board` on a second TV/monitor for live **NOW PLAYING** telemetry, top-3 podium, today/all-time filters, JSON export/import, and two-click operator reset.
   - Syncs instantaneously across tabs/windows with `BroadcastChannel` + `localStorage` (`storage` event fallback) — no backend required.
 - **Shareable offline receipt card**: Generates a PNG achievement card with an embedded QR code locally on `<canvas>`.
-- **100% original IP & audio**: No Riot Games names, artwork, or assets. Music and SFX are synthesized live via Web Audio API.
+- **100% original art, audio, and IP**: Zero third-party assets or trademarks. Music and SFX are synthesized live via Web Audio API.
 
 ## Quick Start
 ```bash
@@ -47,3 +47,4 @@ The production bundle in `dist/` uses relative paths (`base: './'`) and requires
 
 ## License
 MIT — see [LICENSE](./LICENSE).
+The bundled qrcode library is MIT licensed; its notice is in [QRCODE-LICENSE.txt](./QRCODE-LICENSE.txt) and `dist/licenses/qrcode.txt`.

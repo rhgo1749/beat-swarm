@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
+import { loadConfigFromFile } from 'vite';
 
 const bundle = await build({
   stdin: {
     contents: `export * from './src/game/engine.ts';
       export * from './src/game/constants.ts';
       export * from './src/ranking/store.ts';
-      export * from './src/ui/boardView.ts';`,
+      export * from './src/ui/boardView.ts';
+      export * from './src/ui/card.ts';
+      export * from './src/audio/beatEngine.ts';`,
     resolveDir: process.cwd(),
     loader: 'ts',
   },
   bundle: true,
   write: false,
   format: 'esm',
-  platform: 'node',
+  platform: 'browser',
   logLevel: 'silent',
 });
 const game = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
@@ -23,6 +27,7 @@ let nextFrame;
 const windowListeners = new Map();
 globalThis.window = {
   devicePixelRatio: 1,
+  AudioContext: undefined,
   addEventListener(type, callback) {
     if (!windowListeners.has(type)) windowListeners.set(type, []);
     windowListeners.get(type).push(callback);
@@ -33,8 +38,12 @@ globalThis.window = {
 };
 const storage = new Map();
 let storageBlocked = false;
+let readsBlocked = false;
 globalThis.localStorage = {
-  getItem(key) { return storage.get(key) ?? null; },
+  getItem(key) {
+    if (readsBlocked) throw new Error('storage unavailable');
+    return storage.get(key) ?? null;
+  },
   setItem(key, value) {
     if (storageBlocked) throw new Error('quota exceeded');
     storage.set(key, String(value));
@@ -71,6 +80,7 @@ const close = (actual, expected, tolerance = 1e-8) =>
 function newStore() {
   storage.clear();
   storageBlocked = false;
+  readsBlocked = false;
   windowListeners.clear();
   return new game.BoothRankingStore();
 }
@@ -87,6 +97,28 @@ function summary(overrides = {}) {
   return {
     tempo: 'groove', score: 250, kills: 4, maxCombo: 5, onBeatPct: 80,
     cleared: true, timestamp: Date.now(), ...overrides,
+  };
+}
+
+function audioContextClass(initialState = 'running') {
+  const param = () => ({ value: 0, setValueAtTime() {}, exponentialRampToValueAtTime() {}, setTargetAtTime() {} });
+  const node = () => ({
+    gain: param(), frequency: param(), Q: param(), disconnected: false,
+    connect(destination) { this.destination = destination; return destination; },
+    disconnect() { this.disconnected = true; },
+    start() {}, stop() {},
+  });
+  return class {
+    state = initialState;
+    currentTime = 0;
+    sampleRate = 100;
+    destination = {};
+    createGain() { return node(); }
+    createOscillator() { return node(); }
+    createBiquadFilter() { return node(); }
+    createBufferSource() { return node(); }
+    createBuffer() { return { getChannelData: () => new Float32Array(25) }; }
+    resume() { return Promise.resolve(); }
   };
 }
 
@@ -169,6 +201,66 @@ test('failed storage writes retain scores in memory and recover on the next writ
   assert.equal(JSON.parse(storage.get(game.STORAGE_KEY)).length, 2);
 });
 
+test('failed reads never promote fallback seeds or overwrite durable records', () => {
+  const store = newStore();
+  const durable = record('durable');
+  storage.set(game.STORAGE_KEY, JSON.stringify([durable]));
+  readsBlocked = true;
+  store.loadAll();
+  assert.equal(store.hasPendingWrites(), false);
+  const saved = store.saveRun('OFFLINE', summary()).entry;
+  assert.equal(store.hasPendingWrites(), true);
+  assert.deepEqual(JSON.parse(storage.get(game.STORAGE_KEY)), [durable]);
+  assert.ok(store.loadAll().some((entry) => entry.id === saved.id));
+  const remote = record('remote', { score: 200 });
+  storage.set(game.STORAGE_KEY, JSON.stringify([durable, remote]));
+  readsBlocked = false;
+  store.saveRun('RECOVERED', summary());
+  assert.equal(store.hasPendingWrites(), false);
+  const ids = JSON.parse(storage.get(game.STORAGE_KEY)).map((entry) => entry.id);
+  for (const id of ['durable', 'remote', saved.id]) assert.ok(ids.includes(id), id);
+  assert.equal(ids.length, 4);
+});
+
+test('pending operations replay in order over the latest durable snapshot', () => {
+  const store = newStore();
+  store.clearAll();
+  const past = new Date();
+  past.setDate(past.getDate() - 1);
+  storageBlocked = true;
+  store.importJson(JSON.stringify([record('before-clear')]));
+  store.clearToday('groove');
+  store.importJson(JSON.stringify([record('after-clear')]));
+  storage.set(game.STORAGE_KEY, JSON.stringify([
+    record('remote-today'), record('remote-past', { dateKey: game.todayDateKey(past) }),
+    record('remote-rush', { tempo: 'rush' }),
+  ]));
+  storageBlocked = false;
+  store.saveRun('RECOVERED', summary());
+  const ids = JSON.parse(storage.get(game.STORAGE_KEY)).map((entry) => entry.id);
+  assert.ok(ids.includes('remote-past'));
+  assert.ok(ids.includes('remote-rush'));
+  assert.ok(ids.includes('after-clear'));
+  assert.ok(!ids.includes('before-clear'));
+  assert.ok(!ids.includes('remote-today'));
+  assert.equal(store.hasPendingWrites(), false);
+});
+
+test('clearAll stays pending across repeated failures and clears the recovered snapshot', () => {
+  const store = newStore();
+  storage.set(game.STORAGE_KEY, JSON.stringify([record('original')]));
+  storageBlocked = true;
+  store.clearAll();
+  store.importJson(JSON.stringify([record('kept')]));
+  assert.equal(store.hasPendingWrites(), true);
+  assert.deepEqual(JSON.parse(storage.get(game.STORAGE_KEY)).map((entry) => entry.id), ['original']);
+  storage.set(game.STORAGE_KEY, JSON.stringify([record('remote')]));
+  storageBlocked = false;
+  store.importJson(JSON.stringify([record('final')]));
+  assert.deepEqual(new Set(JSON.parse(storage.get(game.STORAGE_KEY)).map((entry) => entry.id)), new Set(['kept', 'final']));
+  assert.equal(store.hasPendingWrites(), false);
+});
+
 test('legacy migration and import keep valid old records and ignore duplicates', () => {
   const store = newStore();
   const legacy = record('legacy', { score: 777 });
@@ -223,7 +315,7 @@ test('broadcast failures cannot break saves and live messages fall back to stora
   globalThis.BroadcastChannel = undefined;
 });
 
-test('channel construction errors fall back, while working channels post directly', () => {
+test('channel construction errors fall back, while working channels also publish to storage', () => {
   globalThis.BroadcastChannel = class { constructor() { throw new Error('unavailable'); } };
   let store = newStore();
   store.clearAll();
@@ -233,8 +325,54 @@ test('channel construction errors fall back, while working channels post directl
   store = newStore();
   store.clearAll();
   assert.equal(posted[0].type, 'board-updated');
-  assert.deepEqual([...storage.keys()], [game.STORAGE_KEY]);
+  assert.ok([...storage.keys()].some((key) => key !== game.STORAGE_KEY));
   globalThis.BroadcastChannel = undefined;
+});
+
+test('mixed transports deliver each message once, including board updates', () => {
+  const channels = [];
+  const posted = [];
+  globalThis.BroadcastChannel = class {
+    constructor() { channels.push(this); }
+    postMessage(message) { posted.push(message); }
+  };
+  const sender = newStore();
+  const receiver = new game.BoothRankingStore();
+  globalThis.BroadcastChannel = class { constructor() { throw new Error('unavailable'); } };
+  const fallback = new game.BoothRankingStore();
+  const received = [];
+  const fallbackReceived = [];
+  receiver.subscribe((msg) => received.push(msg));
+  fallback.subscribe((msg) => fallbackReceived.push(msg));
+  const deliver = () => {
+    const key = [...storage.keys()].find((key) => key !== game.STORAGE_KEY);
+    for (const listener of windowListeners.get('storage')) {
+      listener({ key: game.STORAGE_KEY, newValue: storage.get(game.STORAGE_KEY) });
+      listener({ key, newValue: storage.get(key) });
+    }
+    channels[1].onmessage({ data: posted.at(-1) });
+  };
+  try {
+    sender.clearAll();
+    deliver();
+    sender.broadcastLive({ active: true, tempo: 'rush', score: 1, combo: 0, kills: 0,
+      remainingSec: 90, phase: 'WARM-UP', bpm: 148, hp: 3, maxHp: 3 });
+    deliver();
+    sender.saveRun('PLAYER', summary());
+    const saved = posted.at(-2);
+    channels[1].onmessage({ data: saved });
+    const key = [...storage.keys()].find((key) => key !== game.STORAGE_KEY);
+    for (const listener of windowListeners.get('storage')) {
+      listener({ key, newValue: JSON.stringify({ message: saved, messageId: saved.messageId }) });
+    }
+    assert.equal(received.at(-1).type, 'saved');
+    deliver();
+    assert.deepEqual(received.map((msg) => msg.type), ['board-updated', 'live', 'saved', 'board-updated']);
+    assert.deepEqual(fallbackReceived.map((msg) => msg.type), ['board-updated', 'live', 'saved', 'board-updated']);
+    assert.notEqual(posted[0].messageId, posted[1].messageId);
+  } finally {
+    globalThis.BroadcastChannel = undefined;
+  }
 });
 
 test('board ignores malformed messages, escapes records, and rejects oversized files before reading', async () => {
@@ -261,7 +399,8 @@ test('board ignores malformed messages, escapes records, and rejects oversized f
     hasPendingWrites: () => false,
   };
   window.location = { search: '' };
-  window.setInterval = () => 1;
+  let interval;
+  window.setInterval = (fn) => { interval = fn; return 1; };
   window.setTimeout = () => 1;
   window.clearTimeout = () => {};
   let toast;
@@ -279,10 +418,68 @@ test('board ignores malformed messages, escapes records, and rejects oversized f
   subscriber({ type: 'live', active: true, tempo: 'rush', phase: 'WARM-UP', score: 1,
     combo: 0, kills: 0, remainingSec: 90, bpm: 148, hp: 3, maxHp: 3, updatedAt: Date.now() });
   assert.match(nodes.get('#live-state').textContent, /RUSH/);
+  const now = Date.now;
+  let clock = now();
+  Date.now = () => clock;
+  try {
+    subscriber({ type: 'live', active: true, tempo: 'chill', phase: 'WARM-UP', score: 1,
+      combo: 0, kills: 0, remainingSec: 90, bpm: 100, hp: 3, maxHp: 3, updatedAt: clock - 60000 });
+    interval();
+    assert.match(nodes.get('#live-state').textContent, /CHILL/);
+    subscriber({ type: 'live', active: true, tempo: 'rush', phase: 'WARM-UP', score: 1,
+      combo: 0, kills: 0, remainingSec: 90, bpm: 148, hp: 3, maxHp: 3, updatedAt: clock + 86400000 });
+    assert.match(nodes.get('#live-state').textContent, /CHILL/);
+    clock += 5999;
+    interval();
+    assert.match(nodes.get('#live-state').textContent, /CHILL/);
+    clock += 2;
+    interval();
+    assert.equal(nodes.get('#live-state').textContent, 'IDLE');
+  } finally {
+    Date.now = now;
+  }
   nodes.get('#file-import').files = [{ size: game.MAX_JSON_LENGTH + 1, text() { throw new Error('read'); } }];
   await nodes.get('#file-import').handlers.change();
   assert.equal(toast.textContent, 'INVALID JSON FILE');
   delete globalThis.document;
+});
+
+test('superseded card renders cannot draw an old QR over a newer callsign', async () => {
+  const labels = [];
+  const qrDraws = [];
+  const ctx = new Proxy({
+    fillText(text) { labels.push(text); },
+    measureText() { return { width: 10 }; },
+    drawImage(image) { qrDraws.push(image); },
+  }, { get(target, prop) { return prop in target ? target[prop] : () => {}; } });
+  const canvas = { getContext: () => ctx };
+  globalThis.document = {
+    createElement() {
+      return { getContext: () => ({
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        clearRect() {}, putImageData() {},
+      }) };
+    },
+  };
+  try {
+    const old = game.renderAchievementCard(canvas, summary(), 'OLD', 1);
+    const latest = game.renderAchievementCard(canvas, summary(), 'NEW', 1);
+    await Promise.all([old, latest]);
+    assert.ok(labels.includes('NEW'));
+    assert.equal(qrDraws.length, 1);
+    assert.ok(labels.lastIndexOf('NEW') > labels.lastIndexOf('OLD'));
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test('production build emits the full qrcode MIT license', async () => {
+  const config = await loadConfigFromFile({ command: 'build', mode: 'production' });
+  const plugin = config.config.plugins.find((item) => item.name === 'qrcode-license');
+  let emitted;
+  plugin.generateBundle.call({ emitFile(file) { emitted = file; } });
+  assert.equal(emitted.fileName, 'licenses/qrcode.txt');
+  assert.equal(emitted.source.trim(), readFileSync('node_modules/qrcode/license', 'utf8').trim());
 });
 
 test('fixed world keeps player radius and dash-to-arena ratio across viewports', () => {
@@ -315,7 +512,8 @@ test('fixed world keeps player radius and dash-to-arena ratio across viewports',
   }
 });
 
-test('countdown lasts three track beats for each tempo and pauses on rotation', () => {
+test('countdown lasts three track beats for each tempo and pauses on rotation', (t) => {
+  t.mock.method(performance, 'now', () => 1000);
   for (const tempo of game.TEMPO_ORDER) {
     const { engine } = engineAt();
     engine.startRun(tempo, true);
@@ -336,7 +534,7 @@ test('countdown lasts three track beats for each tempo and pauses on rotation', 
   }
 });
 
-test('delayed frames advance the countdown by real time and carry over to the round', () => {
+test('delayed countdown frames start the round and beat together at zero', () => {
   const { engine } = engineAt();
   const beat = 60 / game.TEMPOS.groove.baseBpm;
   engine.startRun('groove', true);
@@ -344,9 +542,11 @@ test('delayed frames advance the countdown by real time and carry over to the ro
   engine.startLoop();
   nextFrame(engine.lastTs + beat * 2000);
   close(engine.countdownSec, beat);
+  engine.beat.beatAccum = 9;
   nextFrame(engine.lastTs + (beat + 0.2) * 1000);
   assert.equal(engine.getMode(), 'playing');
-  close(engine.elapsedSec, 0.2);
+  close(engine.elapsedSec, 0);
+  close(engine.beat.beatAccum, 0);
   engine.destroy();
 });
 
@@ -371,7 +571,8 @@ test('round cap counts hitstop and delayed animation frames', () => {
   engine.destroy();
 });
 
-test('rotation pauses the round clock before normal completion', () => {
+test('rotation pauses the round clock before normal completion', (t) => {
+  t.mock.method(performance, 'now', () => 1000);
   const { engine, summaries } = engineAt();
   engine.startRun('chill');
   engine.elapsedSec = 89.9;
@@ -382,6 +583,159 @@ test('rotation pauses the round clock before normal completion', () => {
   engine.update(0.11);
   assert.equal(engine.getMode(), 'finished');
   assert.equal(summaries[0].survivedSec, 90);
+});
+
+test('slow frames use bounded simulation steps while the round follows active time', (t) => {
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const { engine } = engineAt();
+  engine.startRun('groove');
+  engine.enemies = [];
+  engine.render = () => {};
+  const steps = [];
+  engine.updateSpawners = (dt) => steps.push(dt);
+  engine.startLoop();
+  for (let i = 0; i < 10; i++) {
+    now += 100;
+    nextFrame(now);
+  }
+  close(engine.elapsedSec, 1);
+  close(steps.reduce((a, b) => a + b, 0), 1);
+  assert.ok(steps.every((dt) => dt <= 0.05));
+  steps.length = 0;
+  now += 1000;
+  nextFrame(now);
+  close(engine.elapsedSec, 2);
+  close(steps.reduce((a, b) => a + b, 0), 0.25);
+  assert.ok(steps.length <= 16);
+  engine.destroy();
+});
+
+test('fatal subsystems stop same-frame pickup updates and later broadcasts', () => {
+  const { engine, summaries, snapshots } = engineAt();
+  engine.startRun('groove');
+  let pickups = 0;
+  engine.updateHazards = () => engine.finishRun(false);
+  engine.updateGems = () => { pickups++; engine.score += 100; };
+  engine.updateCores = () => { pickups++; engine.hp++; };
+  const count = snapshots.length;
+  engine.update(0.01);
+  assert.equal(summaries.length, 1);
+  assert.equal(pickups, 0);
+  assert.equal(engine.score, summaries[0].score);
+  assert.equal(snapshots.length, count + 1);
+});
+
+test('a fatal hazard cannot collect a gem or shield in the finishing frame', () => {
+  const { engine, summaries } = engineAt();
+  engine.startRun('groove');
+  engine.enemies = [];
+  engine.updateSpawners = () => {};
+  engine.hp = 1;
+  engine.invulnSec = 0;
+  engine.hitInvulnSec = 0;
+  engine.enemyHazards = [{ kind: 'zone', x1: engine.px, y1: engine.py, x2: engine.px, y2: engine.py,
+    radius: 30, color: '#fff', life: 1, maxLife: 1 }];
+  engine.gems = [{ x: engine.px, y: engine.py, value: 100, life: 1 }];
+  engine.cores = [{ kind: 'SHIELD', x: engine.px, y: engine.py, radius: 10, pulse: 0, life: 1 }];
+  engine.update(0.01);
+  assert.equal(engine.getMode(), 'finished');
+  assert.equal(engine.hp, 0);
+  assert.equal(engine.score, summaries[0].score);
+  assert.equal(engine.gems.length, 1);
+  assert.equal(engine.cores.length, 1);
+});
+
+test('rotation accrues active time and blocks input; late pulses finish instead of scoring', (t) => {
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const { engine, summaries } = engineAt();
+  engine.startRun('groove');
+  engine.render = () => {};
+  engine.startLoop();
+  now += 250;
+  engine.setOrientationBlocked(true);
+  close(engine.elapsedSec, 0.25);
+  const position = [engine.pointerX, engine.pointerY];
+  engine.onPointerDown({ pointerType: 'touch', clientX: 0, clientY: 0 });
+  engine.onPointerMove({ clientX: 10, clientY: 10 });
+  engine.triggerPulse();
+  assert.deepEqual([engine.pointerX, engine.pointerY], position);
+  assert.equal(engine.score, 0);
+  now += 10000;
+  engine.setOrientationBlocked(false);
+  close(engine.elapsedSec, 0.25);
+  engine.elapsedSec = 89.9;
+  now += 200;
+  engine.triggerPulse();
+  assert.equal(engine.getMode(), 'finished');
+  assert.equal(summaries[0].survivedSec, 90);
+  assert.equal(engine.score, summaries[0].score);
+  assert.equal(engine.perfectCount + engine.goodCount + engine.offCount, 0);
+  engine.destroy();
+});
+
+test('audio unlock, interruption, pause, and reset preserve phase and isolate voices', (t) => {
+  t.mock.property(window, 'AudioContext', audioContextClass());
+  const beat = new game.BeatEngine();
+  beat.unlock();
+  beat.reset('groove');
+  const ctx = beat.ctx;
+  ctx.currentTime = 0.1;
+  beat.step(0.1, false);
+  close(beat.beatAccum, 0.1 * game.TEMPOS.groove.baseBpm / 60);
+  ctx.currentTime = 1;
+  beat.unlock();
+  beat.step(0, false);
+  close(beat.beatAccum, game.TEMPOS.groove.baseBpm / 60);
+  ctx.state = 'suspended';
+  ctx.onstatechange();
+  beat.step(2, false);
+  const fallback = beat.beatAccum;
+  ctx.state = 'running';
+  ctx.onstatechange();
+  beat.step(0, false);
+  close(beat.beatAccum, fallback);
+  beat.playFinish(true);
+  const finishBus = beat.voiceGain;
+  beat.reset('groove');
+  assert.equal(finishBus.disconnected, true);
+  const runBus = beat.voiceGain;
+  ctx.currentTime += 0.2;
+  beat.pause();
+  assert.equal(runBus.disconnected, true);
+  const paused = beat.beatAccum;
+  ctx.currentTime += 5;
+  beat.step(5, false);
+  close(beat.beatAccum, paused);
+  beat.resume();
+  ctx.currentTime += 0.25;
+  beat.step(0.25, false);
+  close(beat.beatAccum, paused + 0.25 * game.TEMPOS.groove.baseBpm / 60);
+});
+
+test('rejected and stale audio resumes do not disturb a reset', async (t) => {
+  let resolveResume;
+  class Suspended extends audioContextClass('suspended') {
+    resume() { return new Promise((resolve) => { resolveResume = resolve; }); }
+  }
+  t.mock.property(window, 'AudioContext', Suspended);
+  const beat = new game.BeatEngine();
+  beat.unlock();
+  beat.reset('rush');
+  beat.ctx.state = 'running';
+  resolveResume();
+  await Promise.resolve();
+  assert.equal(beat.clockRunning, false);
+  close(beat.beatAccum, 0);
+  beat.step(0, false);
+  assert.equal(beat.clockRunning, true);
+  beat.ctx.state = 'suspended';
+  beat.ctx.onstatechange();
+  beat.ctx.resume = () => Promise.reject(new Error('autoplay blocked'));
+  beat.unlock();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(beat.clockRunning, false);
 });
 
 test('starting again clears prior run state and reseeds enemy IDs', () => {

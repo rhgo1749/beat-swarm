@@ -3,6 +3,8 @@ import { TEMPO_ORDER, TEMPOS } from '../game/constants';
 import type { LeaderboardEntry, RunSummary, TempoId } from '../game/types';
 import { detectNameScript, type NameScript } from '../ranking/store';
 
+const renderGenerations = new WeakMap<HTMLCanvasElement, number>();
+
 function getNameFontSpec(script: NameScript): { font: string; primaryFamily: string; size: number } {
   switch (script) {
     case 'ko':
@@ -148,6 +150,10 @@ export async function renderAchievementCard(
   rank: number,
   savedEntry?: LeaderboardEntry,
 ): Promise<void> {
+  const generation = (renderGenerations.get(canvas) ?? 0) + 1;
+  renderGenerations.set(canvas, generation);
+  const isCurrent = () => renderGenerations.get(canvas) === generation;
+
   if (document.fonts?.ready) {
     try {
       await document.fonts.ready;
@@ -155,6 +161,21 @@ export async function renderAchievementCard(
       // Proceed with fallback monospace if font readiness check fails
     }
   }
+  if (!isCurrent()) return;
+
+  const cleanName = Array.from(callsign.trim() || 'PLAYER')
+    .slice(0, 12)
+    .join('')
+    .replace(/[a-z]/g, (ch) => ch.toUpperCase());
+  const nameSpec = getNameFontSpec(detectNameScript(cleanName));
+  if (document.fonts?.load) {
+    try {
+      await document.fonts.load(nameSpec.font, cleanName);
+    } catch {
+      // Fall back to loaded stack if browser rejects load descriptor
+    }
+  }
+  if (!isCurrent()) return;
 
   const width = 640;
   const height = 360;
@@ -249,18 +270,6 @@ export async function renderAchievementCard(
   ctx.fillText(summary.cleared ? 'CLEAR' : `${summary.survivedSec.toFixed(0)}S`, 196, 84);
 
   // Player name with script-matched 8-bit bitmap font (EN / KO / JA / ZH)
-  const cleanName = Array.from(callsign.trim() || 'PLAYER')
-    .slice(0, 12)
-    .join('')
-    .replace(/[a-z]/g, (ch) => ch.toUpperCase());
-  const nameSpec = getNameFontSpec(detectNameScript(cleanName));
-  if (document.fonts?.load) {
-    try {
-      await document.fonts.load(nameSpec.font, cleanName);
-    } catch {
-      // Fall back to loaded stack if browser rejects load descriptor
-    }
-  }
   ctx.fillStyle = '#f8fafc';
   let nameFontSize = nameSpec.size;
   ctx.font = nameSpec.font;
@@ -325,6 +334,7 @@ export async function renderAchievementCard(
       margin: 1,
       color: { dark: '#040914', light: '#f8fafc' },
     });
+    if (!isCurrent()) return;
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(468, 174, 140, 140);
     ctx.drawImage(qrCanvas, 474, 180, 128, 128);

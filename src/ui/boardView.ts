@@ -2,6 +2,9 @@ import { TEMPO_ORDER, TEMPOS } from '../game/constants';
 import type { LeaderboardEntry, LiveStatusPacket, TempoId } from '../game/types';
 import { BoothRankingStore, detectNameScript, isValidTempo, loadPreferredTempo, MAX_JSON_LENGTH } from '../ranking/store';
 
+const LIVE_STALE_MS = 6000;
+const MAX_LIVE_FUTURE_SKEW_MS = 5000;
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -42,6 +45,7 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
   let scope: 'today' | 'all' = 'today';
   let highlightId: string | null = null;
   let lastLive: LiveStatusPacket | null = null;
+  let lastLiveReceivedAt = 0;
   let resetArmed = false;
   let resetTimer: number | null = null;
   let toastTimer: number | null = null;
@@ -199,7 +203,7 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
   };
 
   const renderLive = () => {
-    const stale = !lastLive || Date.now() - lastLive.updatedAt > 2500;
+    const stale = !lastLive || Date.now() - lastLiveReceivedAt > LIVE_STALE_MS;
     if (!lastLive || !lastLive.active || stale) {
       liveBanner.classList.add('idle');
       liveDot.classList.add('idle');
@@ -223,9 +227,12 @@ export function mountBoardView(root: HTMLElement, store: BoothRankingStore): voi
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'live') {
       if (!isLivePacket(msg)) return;
-      const newRun = !lastLive?.active || Date.now() - lastLive.updatedAt > 2500;
+      const receivedAt = Date.now();
+      if (msg.updatedAt > receivedAt + MAX_LIVE_FUTURE_SKEW_MS) return;
+      const newRun = !lastLive?.active || receivedAt - lastLiveReceivedAt > LIVE_STALE_MS;
       const changedTempo = lastLive?.tempo !== msg.tempo;
       lastLive = msg;
+      lastLiveReceivedAt = receivedAt;
       renderLive();
       if (msg.active && (newRun || changedTempo)) {
         setActiveTempo(msg.tempo);

@@ -252,7 +252,10 @@ function diatonicHarmonyMidi(midi: number, scale: number[], degreeOffset: number
 export class BeatEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private voiceGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private clockRunning = false;
+  private paused = false;
   private muted: boolean;
   private tempo: TempoId = 'groove';
   private bpm = TEMPOS.groove.baseBpm;
@@ -261,6 +264,7 @@ export class BeatEngine {
   private nextScheduleBeat = 0;
   private anchorAudioTime = 0;
   private anchorBeat = 0;
+  private generation = 0;
 
   constructor() {
     this.muted = this.loadMute();
@@ -292,46 +296,110 @@ export class BeatEngine {
   }
 
   public unlock(): void {
+    let newContext: AudioContext | null = null;
     try {
+      if (this.ctx?.state === 'closed') {
+        this.syncClockSource();
+        this.ctx = null;
+        this.masterGain = null;
+        this.voiceGain = null;
+        this.noiseBuffer = null;
+      }
       if (!this.ctx) {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return;
-        this.ctx = new AudioCtx();
-        this.masterGain = this.ctx.createGain();
-        this.masterGain.gain.value = this.muted ? 0 : 0.42;
+        const ctx = new AudioCtx();
+        newContext = ctx;
+        const masterGain = ctx.createGain();
+        masterGain.gain.value = this.muted ? 0 : 0.42;
 
         // Gentle limiter so stacked chiptune voices + SFX stay crisp without clipping
-        if (typeof this.ctx.createDynamicsCompressor === 'function') {
-          const comp = this.ctx.createDynamicsCompressor();
+        if (typeof ctx.createDynamicsCompressor === 'function') {
+          const comp = ctx.createDynamicsCompressor();
           comp.threshold.value = -10;
           comp.knee.value = 12;
           comp.ratio.value = 6;
           comp.attack.value = 0.004;
           comp.release.value = 0.12;
-          this.masterGain.connect(comp).connect(this.ctx.destination);
+          masterGain.connect(comp).connect(ctx.destination);
         } else {
-          this.masterGain.connect(this.ctx.destination);
+          masterGain.connect(ctx.destination);
         }
-        this.noiseBuffer = this.createNoiseBuffer(this.ctx);
-        this.syncAnchorToNow();
+        const voiceGain = ctx.createGain();
+        voiceGain.connect(masterGain);
+        const noiseBuffer = this.createNoiseBuffer(ctx);
+        this.ctx = ctx;
+        this.masterGain = masterGain;
+        this.voiceGain = voiceGain;
+        this.noiseBuffer = noiseBuffer;
+        ctx.onstatechange = () => {
+          if (this.ctx === ctx) this.syncClockSource();
+        };
       }
-      if (this.ctx.state === 'suspended') {
-        void this.ctx.resume().then(() => this.syncAnchorToNow());
-      } else {
-        this.syncAnchorToNow();
+      this.syncClockSource();
+      const ctx = this.ctx;
+      if (ctx.state !== 'running' && ctx.state !== 'closed') {
+        const generation = this.generation;
+        void Promise.resolve(ctx.resume()).then(() => {
+          if (this.ctx === ctx && this.generation === generation) this.syncClockSource();
+        }).catch(() => {});
       }
     } catch {
+      if (newContext && this.ctx !== newContext) {
+        try {
+          void newContext.close().catch(() => {});
+        } catch {
+          // Ignore cleanup errors from unavailable Web Audio implementations
+        }
+      }
       // Visual-first mode keeps working without Web Audio
     }
   }
 
-  private syncAnchorToNow(): void {
-    if (!this.ctx) return;
-    this.anchorAudioTime = this.ctx.currentTime;
-    this.anchorBeat = this.beatAccum;
-    this.nextScheduleBeat = Math.max(this.nextScheduleBeat, Math.floor(this.beatAccum) + 1);
+  private replaceVoiceBus(): void {
+    this.voiceGain?.disconnect();
+    this.voiceGain = null;
+    if (!this.ctx || !this.masterGain || this.ctx.state === 'closed') return;
+    this.voiceGain = this.ctx.createGain();
+    this.voiceGain.connect(this.masterGain);
+  }
+
+  private syncClockSource(): void {
+    const running = !!this.ctx && this.ctx.state === 'running' && !this.paused;
+    if (running === this.clockRunning) return;
+    if (this.clockRunning && this.ctx) {
+      this.beatAccum = Math.max(
+        this.beatAccum,
+        this.anchorBeat + ((this.ctx.currentTime - this.anchorAudioTime) * this.bpm) / 60,
+      );
+      this.replaceVoiceBus();
+    }
+    this.clockRunning = running;
+    if (running && this.ctx) {
+      this.anchorAudioTime = this.ctx.currentTime;
+      this.anchorBeat = this.beatAccum;
+      this.nextScheduleBeat = this.beatAccum === 0 && this.lastWholeBeat < 0
+        ? 0
+        : Math.floor(this.beatAccum) + 1;
+    }
+  }
+
+  public pause(): void {
+    if (this.paused) return;
+    this.syncClockSource();
+    const wasRunning = this.clockRunning;
+    this.paused = true;
+    this.syncClockSource();
+    if (!wasRunning) this.replaceVoiceBus();
+  }
+
+  public resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.syncClockSource();
+    if (this.ctx && this.ctx.state !== 'running') this.unlock();
   }
 
   private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -347,6 +415,9 @@ export class BeatEngine {
   }
 
   public reset(tempo: TempoId): void {
+    this.generation += 1;
+    this.syncClockSource();
+    this.replaceVoiceBus();
     this.tempo = tempo;
     this.bpm = TEMPOS[tempo].baseBpm;
     this.beatAccum = 0;
@@ -363,8 +434,9 @@ export class BeatEngine {
 
   public setBpm(bpm: number): void {
     if (bpm === this.bpm) return;
+    this.syncClockSource();
     // Re-anchor at the current exact beat so BPM lifts never skip or snap the bar
-    if (this.ctx && this.ctx.state === 'running') {
+    if (this.ctx && this.clockRunning) {
       const now = this.ctx.currentTime;
       this.anchorBeat = this.anchorBeat + ((now - this.anchorAudioTime) * this.bpm) / 60;
       this.anchorAudioTime = now;
@@ -390,7 +462,9 @@ export class BeatEngine {
     bossPhase: boolean,
     section: MusicSection = bossPhase ? 'boss' : 'normal',
   ): { beatFired: boolean; beatIndex: number } {
-    if (this.ctx && this.ctx.state === 'running') {
+    this.syncClockSource();
+    if (this.paused) return { beatFired: false, beatIndex: Math.floor(this.beatAccum) };
+    if (this.ctx && this.clockRunning) {
       const now = this.ctx.currentTime;
       const beatSec = 60 / this.bpm;
       let exactBeat = this.anchorBeat + (now - this.anchorAudioTime) / beatSec;
@@ -408,13 +482,7 @@ export class BeatEngine {
       while (this.nextScheduleBeat <= horizonBeat) {
         const scheduledBeat = this.nextScheduleBeat;
         let targetTime = this.anchorAudioTime + (scheduledBeat - this.anchorBeat) * beatSec;
-        if (scheduledBeat === 0 && targetTime < now) {
-          // Lock the very first downbeat to now so beat 0 and beat 1 share exact spacing
-          this.anchorAudioTime = now;
-          this.anchorBeat = 0;
-          exactBeat = 0;
-          targetTime = now;
-        } else if (targetTime < now) {
+        if (targetTime < now) {
           targetTime = now;
         }
         this.playBeatArrangement(scheduledBeat, bossPhase, section, targetTime);
@@ -456,7 +524,7 @@ export class BeatEngine {
     section: MusicSection,
     startTime: number,
   ): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const beatSec = 60 / this.bpm;
     const spec = TRACKS[this.tempo];
 
@@ -591,7 +659,7 @@ export class BeatEngine {
   }
 
   private triggerChipKick(time: number, vol: number, startFreq: number): void {
-    if (!this.ctx || !this.masterGain) return;
+    if (!this.ctx || !this.voiceGain) return;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'triangle';
@@ -599,13 +667,13 @@ export class BeatEngine {
     osc.frequency.exponentialRampToValueAtTime(44, time + 0.095);
     gain.gain.setValueAtTime(vol, time);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.14);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain).connect(this.voiceGain);
     osc.start(time);
     osc.stop(time + 0.15);
   }
 
   private triggerSnare(time: number, vol: number, cutoff: number): void {
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (!this.ctx || !this.voiceGain || !this.noiseBuffer) return;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
@@ -615,13 +683,13 @@ export class BeatEngine {
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(vol, time);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.1);
-    src.connect(filter).connect(gain).connect(this.masterGain);
+    src.connect(filter).connect(gain).connect(this.voiceGain);
     src.start(time);
     src.stop(time + 0.11);
   }
 
   private triggerHat(time: number, vol: number): void {
-    if (!this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (!this.ctx || !this.voiceGain || !this.noiseBuffer) return;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
@@ -630,13 +698,13 @@ export class BeatEngine {
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(vol, time);
     gain.gain.exponentialRampToValueAtTime(0.001, time + 0.04);
-    src.connect(filter).connect(gain).connect(this.masterGain);
+    src.connect(filter).connect(gain).connect(this.voiceGain);
     src.start(time);
     src.stop(time + 0.045);
   }
 
   private triggerChipBass(time: number, freq: number, duration: number, vol: number): void {
-    if (!this.ctx || !this.masterGain) return;
+    if (!this.ctx || !this.voiceGain) return;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'triangle';
@@ -644,7 +712,7 @@ export class BeatEngine {
     gain.gain.setValueAtTime(vol, time);
     gain.gain.setValueAtTime(vol * 0.85, time + duration * 0.65);
     gain.gain.exponentialRampToValueAtTime(0.001, time + duration);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain).connect(this.voiceGain);
     osc.start(time);
     osc.stop(time + duration + 0.015);
   }
@@ -657,7 +725,7 @@ export class BeatEngine {
     vol: number,
     cutoff: number,
   ): void {
-    if (!this.ctx || !this.masterGain) return;
+    if (!this.ctx || !this.voiceGain) return;
     const osc = this.ctx.createOscillator();
     const filter = this.ctx.createBiquadFilter();
     const gain = this.ctx.createGain();
@@ -668,13 +736,13 @@ export class BeatEngine {
     gain.gain.setValueAtTime(vol, time);
     gain.gain.setValueAtTime(vol * 0.72, time + duration * 0.6);
     gain.gain.exponentialRampToValueAtTime(0.001, time + duration);
-    osc.connect(filter).connect(gain).connect(this.masterGain);
+    osc.connect(filter).connect(gain).connect(this.voiceGain);
     osc.start(time);
     osc.stop(time + duration + 0.015);
   }
 
   public playCountdownTick(step: number): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const freq = step <= 0 ? 1046.5 : step === 1 ? 783.99 : 587.33;
     const dur = step <= 0 ? 0.13 : 0.075;
@@ -684,7 +752,7 @@ export class BeatEngine {
   }
 
   public playBossDrop(): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     [0, 0.16, 0.32].forEach((offset, i) => {
       const osc = this.ctx!.createOscillator();
@@ -694,14 +762,14 @@ export class BeatEngine {
       osc.frequency.exponentialRampToValueAtTime(i % 2 === 0 ? 180 : 120, now + offset + 0.15);
       gain.gain.setValueAtTime(0.13, now + offset);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.15);
-      osc.connect(gain).connect(this.masterGain!);
+      osc.connect(gain).connect(this.voiceGain!);
       osc.start(now + offset);
       osc.stop(now + offset + 0.16);
     });
   }
 
   public playPulse(judgment: BeatJudgment): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     if (judgment === 'PERFECT') {
       [659.25, 880, 1318.5].forEach((freq, i) => {
@@ -716,7 +784,7 @@ export class BeatEngine {
   }
 
   public playPickup(): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((freq, i) => {
       this.triggerChipVoice(now + i * 0.036, freq, 'square', 0.12, 0.08, 4200);
@@ -724,7 +792,7 @@ export class BeatEngine {
   }
 
   public playHit(): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     this.triggerSnare(now, 0.22, 900);
     const osc = this.ctx.createOscillator();
@@ -734,13 +802,13 @@ export class BeatEngine {
     osc.frequency.exponentialRampToValueAtTime(48, now + 0.19);
     gain.gain.setValueAtTime(0.2, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain).connect(this.voiceGain);
     osc.start(now);
     osc.stop(now + 0.21);
   }
 
   public playFinish(cleared: boolean): void {
-    if (this.muted || !this.ctx || !this.masterGain || this.ctx.state !== 'running') return;
+    if (this.muted || this.paused || !this.ctx || !this.voiceGain || this.ctx.state !== 'running') return;
     const spec = TRACKS[this.tempo];
     const notes = cleared
       ? spec.finish.map(midiToHz)

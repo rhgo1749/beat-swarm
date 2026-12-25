@@ -202,19 +202,59 @@ function normalizeEntries(values: unknown[], legacy = false): LeaderboardEntry[]
   return Array.from(byId.values());
 }
 
+type RankingOperation =
+  | { type: 'merge'; entries: LeaderboardEntry[] }
+  | { type: 'insert'; entry: LeaderboardEntry; baseId: string }
+  | { type: 'clear-all'; entries: LeaderboardEntry[] }
+  | { type: 'clear-today'; dateKey: string; tempo?: TempoId };
+
+function replayOperations(entries: LeaderboardEntry[], operations: RankingOperation[]): LeaderboardEntry[] {
+  let result = entries;
+  for (const operation of operations) {
+    if (operation.type === 'clear-all') {
+      result = operation.entries;
+    } else if (operation.type === 'clear-today') {
+      result = result.filter((entry) => entry.dateKey !== operation.dateKey ||
+        (operation.tempo !== undefined && entry.tempo !== operation.tempo));
+    } else if (operation.type === 'insert') {
+      for (let suffix = 1; result.some((entry) => entry.id === operation.entry.id); suffix += 1) {
+        operation.entry.id = `${operation.baseId}-${suffix}`;
+      }
+      result = capPerTempo([...result, operation.entry]);
+    } else {
+      const byId = new Map(result.map((entry) => [entry.id, entry]));
+      for (const entry of operation.entries) byId.set(entry.id, entry);
+      result = capPerTempo(Array.from(byId.values()));
+    }
+  }
+  return result;
+}
+
+let nextStoreId = 0;
+
+function createSenderId(): string {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  } catch {
+    // Fall back when the random UUID API is unavailable.
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${++nextStoreId}`;
+}
+
 export class BoothRankingStore {
   private channel: BroadcastChannel | null = null;
   private listeners = new Set<(msg: BoothMessage) => void>();
-  private pendingEntries: LeaderboardEntry[] | null = null;
+  private pendingOperations: RankingOperation[] = [];
+  private lastSnapshot: LeaderboardEntry[] | null = null;
+  private readonly senderId = createSenderId();
   private messageSequence = 0;
+  private seenMessages = new Set<string>();
 
   constructor() {
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
-        this.channel.onmessage = (ev: MessageEvent<BoothMessage>) => {
-          this.listeners.forEach((fn) => fn(ev.data));
-        };
+        this.channel.onmessage = (ev: MessageEvent<unknown>) => this.receive(ev.data);
       } catch {
         this.channel = null;
       }
@@ -222,17 +262,9 @@ export class BoothRankingStore {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', (ev) => {
-        if (ev.key === STORAGE_KEY) {
-          this.listeners.forEach((fn) => fn({ type: 'board-updated', updatedAt: Date.now() }));
-        } else if (ev.key === MESSAGE_KEY && ev.newValue && ev.newValue.length <= 16384) {
+        if (ev.key === MESSAGE_KEY && ev.newValue && ev.newValue.length <= 16384) {
           try {
-            const packet: unknown = JSON.parse(ev.newValue);
-            if (packet && typeof packet === 'object' && 'message' in packet) {
-              const msg = (packet as { message: BoothMessage }).message;
-              if (msg && (msg.type === 'live' || msg.type === 'saved' || msg.type === 'board-updated')) {
-                this.listeners.forEach((fn) => fn(msg));
-              }
-            }
+            this.receive(JSON.parse(ev.newValue));
           } catch {
             // Ignore malformed cross-tab messages.
           }
@@ -256,35 +288,20 @@ export class BoothRankingStore {
   }
 
   public hasPendingWrites(): boolean {
-    return this.pendingEntries !== null;
+    return this.pendingOperations.length > 0;
   }
 
   public loadAll(tempo?: TempoId): LeaderboardEntry[] {
     const select = (entries: LeaderboardEntry[]) =>
       (tempo === undefined ? entries : sortEntries(entries.filter((e) => e.tempo === tempo))).map((e) => ({ ...e }));
-    if (this.pendingEntries) return select(this.pendingEntries);
-
-    let raw: string | null;
-    try {
-      raw = localStorage.getItem(STORAGE_KEY);
-    } catch {
-      this.pendingEntries = createAllBotSeeds();
-      return select(this.pendingEntries);
+    const snapshot = this.readSnapshot();
+    const entries = replayOperations(snapshot?.entries ?? this.lastSnapshot ?? createAllBotSeeds(), this.pendingOperations);
+    if (snapshot && this.hasPendingWrites()) {
+      if (this.persist(entries)) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
+    } else if (snapshot?.needsSeed) {
+      this.persist(entries);
     }
-    if (raw === null) {
-      const seeded = normalizeEntries([...createAllBotSeeds(), ...this.migrateLegacy()]);
-      const capped = capPerTempo(seeded);
-      this.persist(capped);
-      return select(capped);
-    }
-    try {
-      if (raw.length > MAX_JSON_LENGTH) return select(createAllBotSeeds());
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return select(createAllBotSeeds());
-      return select(capPerTempo(normalizeEntries(parsed)));
-    } catch {
-      return select(createAllBotSeeds());
-    }
+    return select(entries);
   }
 
   public loadToday(tempo: TempoId): LeaderboardEntry[] {
@@ -323,13 +340,13 @@ export class BoothRankingStore {
       dateKey: todayDateKey(new Date(summary.timestamp)),
     });
     if (!entry) throw new RangeError('Invalid run summary');
-    const all = this.loadAll();
+    const snapshot = this.readSnapshot();
+    const all = replayOperations(snapshot?.entries ?? this.lastSnapshot ?? createAllBotSeeds(), this.pendingOperations);
     for (let suffix = 1; all.some((e) => e.id === entry.id); suffix += 1) entry.id = `${baseId}-${suffix}`;
 
     const sorted = sortEntries([...all.filter((e) => e.tempo === entry.tempo), entry]);
     const rank = sorted.findIndex((e) => e.id === entry.id) + 1;
-    const next = capPerTempo([...all, entry]);
-    this.persist(next);
+    this.applyOperation({ type: 'insert', entry: { ...entry }, baseId }, all, snapshot !== null);
 
     if (!this.hasPendingWrites()) {
       if (rank <= MAX_LEADERBOARD_ENTRIES_PER_TEMPO) this.broadcast({ type: 'saved', entry, rank });
@@ -339,20 +356,17 @@ export class BoothRankingStore {
   }
 
   public clearAll(keepBots = false): void {
-    const next = keepBots ? createAllBotSeeds() : [];
-    this.persist(next);
+    const snapshot = this.readSnapshot();
+    const all = replayOperations(snapshot?.entries ?? this.lastSnapshot ?? createAllBotSeeds(), this.pendingOperations);
+    this.applyOperation({ type: 'clear-all', entries: keepBots ? createAllBotSeeds() : [] }, all, snapshot !== null);
     if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
   }
 
   public clearToday(tempo?: TempoId): void {
     if (tempo !== undefined && !isValidTempo(tempo)) throw new RangeError('Invalid tempo');
-    const today = todayDateKey();
-    const next = this.loadAll().filter((e) => {
-      if (e.dateKey !== today) return true;
-      if (tempo && e.tempo !== tempo) return true;
-      return false;
-    });
-    this.persist(next);
+    const snapshot = this.readSnapshot();
+    const all = replayOperations(snapshot?.entries ?? this.lastSnapshot ?? createAllBotSeeds(), this.pendingOperations);
+    this.applyOperation({ type: 'clear-today', dateKey: todayDateKey(), tempo }, all, snapshot !== null);
     if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
   }
 
@@ -379,20 +393,38 @@ export class BoothRankingStore {
     if (!arr) throw new TypeError('Invalid ranking JSON');
     const normalized = normalizeEntries(arr, true);
     if (!normalized.length) return 0;
-    const mergedById = new Map<string, LeaderboardEntry>();
-    for (const e of [...this.loadAll(), ...normalized]) {
-      mergedById.set(e.id, e);
-    }
-    const next = capPerTempo(Array.from(mergedById.values()));
-    this.persist(next);
+    const snapshot = this.readSnapshot();
+    const all = replayOperations(snapshot?.entries ?? this.lastSnapshot ?? createAllBotSeeds(), this.pendingOperations);
+    const next = this.applyOperation({ type: 'merge', entries: normalized }, all, snapshot !== null);
     if (!this.hasPendingWrites()) this.broadcast({ type: 'board-updated', updatedAt: Date.now() });
     const importedIds = new Set(normalized.map((e) => e.id));
     return next.filter((e) => importedIds.has(e.id)).length;
   }
 
-  private migrateLegacy(): LeaderboardEntry[] {
+  private readSnapshot(): { entries: LeaderboardEntry[]; needsSeed: boolean } | null {
     try {
-      const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY);
+      let entries: LeaderboardEntry[];
+      if (raw === null) {
+        entries = capPerTempo(normalizeEntries([...createAllBotSeeds(), ...this.migrateLegacy()]));
+      } else {
+        try {
+          const parsed: unknown = raw.length <= MAX_JSON_LENGTH ? JSON.parse(raw) : null;
+          entries = Array.isArray(parsed) ? capPerTempo(normalizeEntries(parsed)) : createAllBotSeeds();
+        } catch {
+          entries = createAllBotSeeds();
+        }
+      }
+      this.lastSnapshot = entries;
+      return { entries, needsSeed: raw === null };
+    } catch {
+      return null;
+    }
+  }
+
+  private migrateLegacy(): LeaderboardEntry[] {
+    const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+    try {
       if (!legacyRaw || legacyRaw.length > MAX_JSON_LENGTH) return [];
       const parsed: unknown = JSON.parse(legacyRaw);
       if (!Array.isArray(parsed)) return [];
@@ -402,28 +434,57 @@ export class BoothRankingStore {
     }
   }
 
+  private receive(packet: unknown): void {
+    if (!packet || typeof packet !== 'object') return;
+    const envelope = packet as { message?: unknown; messageId?: unknown };
+    const value = envelope.message ?? packet;
+    if (!value || typeof value !== 'object') return;
+    const message = value as BoothMessage & { messageId?: unknown };
+    if (message.type !== 'live' && message.type !== 'saved' && message.type !== 'board-updated') return;
+    const id = typeof message.messageId === 'string' ? message.messageId : envelope.messageId;
+    if (typeof id === 'string') {
+      if (this.seenMessages.has(id)) return;
+      this.seenMessages.add(id);
+      if (this.seenMessages.size > 512) this.seenMessages.delete(this.seenMessages.values().next().value!);
+    }
+    const delivered = { ...message };
+    delete delivered.messageId;
+    this.listeners.forEach((fn) => fn(delivered));
+  }
+
   private broadcast(message: BoothMessage): void {
+    const sequence = ++this.messageSequence;
+    const messageId = `${this.senderId}-${sequence}`;
+    const packet = { ...message, messageId };
     if (this.channel) {
       try {
-        this.channel.postMessage(message);
-        return;
+        this.channel.postMessage(packet);
       } catch {
         this.channel = null;
       }
     }
     try {
-      localStorage.setItem(MESSAGE_KEY, JSON.stringify({ message, sequence: ++this.messageSequence }));
+      localStorage.setItem(MESSAGE_KEY, JSON.stringify({ message: packet, messageId, sequence }));
     } catch {
       // Storage may also be unavailable in restricted kiosk modes.
     }
   }
 
-  private persist(entries: LeaderboardEntry[]): void {
+  private applyOperation(operation: RankingOperation, entries: LeaderboardEntry[], available: boolean): LeaderboardEntry[] {
+    this.pendingOperations.push(operation);
+    const next = replayOperations(entries, [operation]);
+    if (available) this.persist(next);
+    return next;
+  }
+
+  private persist(entries: LeaderboardEntry[]): boolean {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
-      this.pendingEntries = null;
+      this.pendingOperations = [];
+      this.lastSnapshot = entries;
+      return true;
     } catch {
-      this.pendingEntries = entries.map((e) => ({ ...e }));
+      return false;
     }
   }
 }

@@ -8,7 +8,7 @@
 - **High-visibility pickups**: Color-coded diamond power cores (`ORBIT`, `BOLT`, `WAVE`, `SURGE`, `SHIELD`) render above ground hazards with sonar beacon rings and high-contrast labels so they remain unmistakable on small mobile screens.
 - **Mobile booth ergonomics**: Touch/coarse-pointer devices enforce landscape orientation with automatic simulation pause/resume on rotation; all UI copy is English while player callsigns support Latin, Korean, Japanese, and Chinese via bundled offline pixel fonts.
 - **Offline booth ranking**: All persistence lives in `localStorage` under explicit versioned keys; cross-tab live board sync uses `BroadcastChannel('beat-swarm-booth')` with `storage` event fallback. Never add mandatory external network dependencies.
-- **Original IP only**: Never reference, mimic, or import Riot Games / third-party character names, art, or audio.
+- **Original IP only**: Never reference, mimic, or import third-party game franchises, trademarks, character names, art, or audio.
 
 ## Code Conventions
 - Strict TypeScript (`npm run typecheck && npm run build`).

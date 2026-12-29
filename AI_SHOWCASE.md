@@ -1,7 +1,7 @@
 # AI-Powered Workflow Story — Beat Swarm
 
 > Submission artifact for the **Cloud9 × JetBrains: Sky's The Limit Hackathon 2026** Bonus Prize (*Best AI-Powered Workflow Story*).
-> All session IDs, commits, bug findings, test counts, and token metrics below come directly from real **JetBrains Junie CLI (`Junie 26.12.2 (4327.12)`)** runs executed inside this repository.
+> All session IDs, prompts, commits, bug findings, rejected designs, screenshots, test counts, and token metrics below come directly from real **JetBrains Junie CLI (`Junie 26.12.2 (4327.12)`)** runs executed inside this repository.
 
 ## 1. Why We Used JetBrains Junie CLI in a Three-Pass Loop
 
@@ -20,7 +20,7 @@ Instead of using an AI coding agent only for initial scaffolding, we used **JetB
 
 The most valuable moment in the workflow happened during **Pass 2 (`session-261225-063753-14z7`)**.
 
-After Pass 1 (`commit 1260a36`) added 16 passing tests and storage-error handling, everything looked green (`npm test` 16/16 pass). Running `junie --review` changed the outcome completely: Junie automatically spawned focused sub-reviewers (`ranking-reviewer` and `engine-reviewer`), wrote temporary reproduction tests against our committed code, and returned **`Needs changes`** with concrete, reproducible failures:
+After Pass 1 (`commit 1260a36`) added 16 passing tests and storage-error handling, everything looked green (`npm test` 16/16 pass). Running `junie --review` changed the outcome completely: Junie automatically spawned focused sub-reviewers (`ranking-reviewer` and `engine-reviewer`), wrote temporary reproduction tests against our committed code (`review-ranking.test.mjs` `0/4` passed, `review-engine.test.mjs` `1/12` passed, `review-card.test.mjs` `0/1` passed), and returned **`Needs changes`** with concrete, reproducible failures:
 
 | Severity | Area | What `junie --review` Reproduced | How Pass 3 (`c5d38b6`) Fixed It |
 | :--- | :--- | :--- | :--- |
@@ -37,7 +37,113 @@ Without `junie --review`, the Pass 1 storage-recovery bug would have shipped wit
 
 ---
 
-## 3. Verifiable Session & Prompt-Usage Metrics
+## 3. The Exact Prompts That Worked
+
+All three passes ran via `junie --trust-project --skip-update-check --log-prompt-usage --output-format=json` (with `--review` added for Pass 2; the single third-party publisher name in Pass 2's original prompt is redacted below to stay consistent with `.junie/guidelines.md`). Pairing explicit product invariants in `.junie/guidelines.md` with hard **non-goals** (no unrequested visual/balance/music rewrites, zero added dependencies) kept every diff minimal and verifiable.
+
+<details>
+<summary><strong>Pass 1 prompt (<code>session-261225-062808-s5fa</code>, <code>--task</code> → <code>1260a36</code>)</strong></summary>
+
+```text
+Audit Beat Swarm against .junie/guidelines.md for offline esports booth reliability and add a clean, fast automated test suite runnable via 'npm test' (zero new external dependencies; you may use Node's built-in node:test and Vite's bundled esbuild if needed). Specifically:
+1. Audit src/ranking/store.ts, src/game/engine.ts, src/main.ts, and src/ui/boardView.ts for real booth edge cases (corrupt/oversized localStorage or JSON import entries, duplicate or invalid tempo/score imports, per-run reset completeness, BroadcastChannel error resilience, safe callsign normalization). Fix any real bugs you find with minimal, clean diffs — do NOT alter visual art, CSS layout, gameplay balance, or audio composition.
+2. Add tests/booth.test.mjs (or .ts bundled via esbuild) wired to 'npm test' in package.json covering:
+   - Offline leaderboard store: per-tempo ranking isolation, corrupt/malformed JSON import hardening, duplicate/bounds handling, multilingual script detection (EN/KO/JA/ZH), and today/all-time filtering.
+   - Core engine booth invariants: fixed 1280x720 world fairness across desktop and mobile viewports (identical dash-across ratio and player radius), track BPM-synced countdown durations across all 4 tempos, 90-second round cap, and clean per-run reset invariants.
+3. Run 'npm run typecheck && npm test && npm run build' and confirm all pass before finishing. Summarize every bug found/fixed and every test added.
+```
+
+</details>
+
+<details>
+<summary><strong>Pass 2 prompt (<code>session-261225-063753-14z7</code>, <code>--review</code>)</strong></summary>
+
+```text
+Review HEAD (commit 1260a36) and the overall Beat Swarm codebase against .junie/guidelines.md for final hackathon release readiness. Check: (1) any remaining edge cases in src/ranking/store.ts, src/ui/boardView.ts, src/ui/card.ts, src/audio/beatEngine.ts, src/game/engine.ts, and src/main.ts (XSS/HTML escaping, AudioContext resume/mute safety, Canvas QR card generation with multilingual callsigns, mobile orientation pause/resume); (2) hackathon rules compliance (100% English UI copy, zero external network dependencies, zero third-party IP/[third-party publisher] assets, clean MIT license). List concrete findings by severity (Critical/Medium/Low) with file and line references, or confirm release readiness.
+```
+
+</details>
+
+<details>
+<summary><strong>Pass 3 prompt (<code>session-261225-064502-1dn1</code>, <code>--task</code> → <code>c5d38b6</code>)</strong></summary>
+
+```text
+Fix every confirmed finding from the Junie --review pass (session-261225-063753-14z7) with minimal, clean diffs and add regression tests in tests/booth.test.mjs. Do NOT alter visual art, CSS layout, gameplay balance, or music composition.
+
+Address each item:
+1. [Critical] src/ranking/store.ts — Never overwrite durable leaderboard data after a transient read failure or stale pending snapshot:
+   - Distinguish a read failure (unloaded/unavailable state) from actual pending user edits (saves/imports/clears). Never mark fallback bot seeds as authoritative pending writes.
+   - Journal pending operations (add/import/clearToday/clearAll) so when storage recovers, we first reload the latest durable snapshot from localStorage (merging/replaying pending ops on top of any other tab's saves), and only clear the pending queue once persistence succeeds. If localStorage is still unreadable/unwritable, keep edits in memory and keep hasPendingWrites() true without clobbering durable records.
+2. [Medium] src/ranking/store.ts — Mixed-transport cross-tab notifications:
+   - When broadcasting live/saved/board-updated messages, support tabs where BroadcastChannel failed by also writing the storage fallback key (with a unique message id) and deduplicating received messages by id on the listener side so BroadcastChannel + storage listeners never double-fire. Update tests/booth.test.mjs accordingly.
+3. [Medium] src/ui/boardView.ts — Stale live-packet expiry:
+   - Use local receipt time (Date.now() at receipt) for the 6s live-banner staleness timer instead of trusting sender updatedAt blindly, and reject implausibly future-dated packets.
+4. [Medium] src/game/engine.ts — Fix timing, pause, and fatal-finish edge cases:
+   - On countdown -> playing transition (GO), initialize both elapsedSec = 0 and beat.reset(this.tempo) cleanly at the same GO instant (do not carry over partial overshoot into elapsedSec without the beat clock, keeping round clock and beat clock 100% in sync at 0 on GO).
+   - Return immediately from update() as soon as any subsystem transitions mode away from 'playing' (e.g., fatal hazard/collision calling finishRun) so later same-frame pickup/gem collection cannot mutate score or HP after the finish summary is emitted.
+   - In triggerPulse() and pointer handling, reject actions while orientationBlocked is true, and check the 90-second deadline (accruing elapsed time up to now when playing) before accepting a late pulse after the deadline.
+   - In setOrientationBlocked(blocked), accrue active time up to the block transition before pausing, and pause/resume the beat engine cleanly so audio doesn't keep running or jump ahead during rotation pause.
+   - In the RAF loop, for delayed frames (>50ms), advance gameplay simulation with bounded fixed substeps (e.g., up to 4 substeps of <=50ms, capped to prevent spiral of death) so slower devices stay closer to real-time gameplay while strictly honoring the 90s cap.
+5. [Medium] src/audio/beatEngine.ts — Fix Web Audio lifecycle and timing bugs:
+   - Make unlock() a no-op if ctx.state === 'running' (do NOT re-anchor beatStartAudioTime to stale beatAccum on every click/tap!).
+   - Handle ctx.resume() Promise rejection with .catch(...) so rejected resume never causes an unhandled rejection, and guard async completion against stale resets.
+   - Detect external transitions from non-running back to 'running' and re-anchor smoothly to the fallback beat clock without rewinding timing.
+   - Track/isolate per-run audio voices via a replaceable per-run GainNode bus (disconnected/replaced on reset()) so prior run finish-cadence notes never bleed into an immediate restart's countdown.
+   - Add pause()/resume() helpers for orientation blocking that suspend/disconnect active cues cleanly and preserve beat phase on resume.
+6. [Medium] src/ui/card.ts — Prevent concurrent renderReceiptCard() calls from overwriting a newer callsign with an older async QR draw (add a monotonic render generation token per canvas and bail if superseded before drawing/returning).
+7. [Medium] vite.config.ts — Ensure third-party MIT license notice for the bundled qrcode library is preserved or emitted cleanly in dist/ (e.g., include a THIRD_PARTY_LICENSES.txt or preserve license banner comment).
+8. [Low] README.md — Remove the specific third-party company name on line 19 and state cleanly that all art, audio, and IP are 100% original with zero third-party assets or trademarks.
+9. Update and expand tests/booth.test.mjs with regression tests covering all the fixes above, then run 'npm run typecheck && npm test && npm run build' and verify everything passes.
+```
+
+</details>
+
+**Why this structure worked:**
+- Anchoring every prompt to `.junie/guidelines.md` prevented scope creep into gameplay, visuals, or audio.
+- Asking Pass 2 to *break* Pass 1 with temporary diagnostic tests caught defects that unit tests authored in the same pass missed.
+- Passing Pass 3 the exact severity-ranked findings and concrete failure invariants turned review output directly into minimal diffs plus permanent regression tests.
+
+---
+
+## 4. Changes We Rejected or Replaced (and Why)
+
+Not every plausible change survived scrutiny. These are the concrete implementations we explicitly rejected and replaced:
+
+1. **Rejected: Caching fallback bot seeds as `pendingEntries` on read failure (`1260a36` → replaced in `c5d38b6`)**
+   - Pass 1 wrote `catch { this.pendingEntries = createAllBotSeeds(); return select(this.pendingEntries); }` inside `BoothRankingStore.loadAll()`.
+   - **Why rejected:** It looked defensive in diff review and passed all 16 initial tests, but `ranking-reviewer` proved that once `localStorage` recovered, the next save or import replaced real durable records with synthetic bot seeds — wiping booth leaderboards.
+   - **Replaced with:** An explicit `pendingOperations` journal (`add`, `import`, `clearToday`, `clearAll`) replayed over the latest durable snapshot on recovery.
+2. **Rejected: Early-return `BroadcastChannel` optimization (`1260a36` → replaced in `c5d38b6`)**
+   - Pass 1 skipped writing the `localStorage` message fallback when the sender tab had a working `BroadcastChannel`.
+   - **Why rejected:** If a second-monitor TV tab's `BroadcastChannel` constructor threw, it silently missed every live status and saved-score update from a healthy sender tab.
+   - **Replaced with:** Dual-transport publishing (`BroadcastChannel` + `localStorage` message key) with unique message IDs and receiver-side `seenMessages` deduplication.
+3. **Rejected: Trusting sender `updatedAt` timestamps for live-banner expiry (`src/ui/boardView.ts`)**
+   - **Why rejected:** Clock skew or a forged future-dated packet kept `NOW PLAYING` stuck on the booth TV indefinitely.
+   - **Replaced with:** Local receipt-time expiry and rejection of implausibly future-dated packets.
+4. **Rejected: Re-anchoring a running `AudioContext` on every click/tap & sharing one audio bus across runs (`src/audio/beatEngine.ts`)**
+   - **Why rejected:** Re-anchoring inside `unlock()` rewound beat phase mid-song, and resetting only counters left finish-cadence oscillators scheduled into an immediate restart's countdown.
+   - **Replaced with:** Running-state no-op in `unlock()`, rejection-safe `.catch()` with generation guards, and a replaceable per-run `voiceGain` bus.
+5. **Rejected: Naming a third-party game publisher in a `README.md` disclaimer (`1260a36` → replaced in `c5d38b6`)**
+   - **Why rejected:** Violated our strict original-IP guideline in `.junie/guidelines.md` (flagged as Low in Pass 2).
+   - **Replaced with:** Neutral wording — `"100% original art, audio, and IP: Zero third-party assets or trademarks."`
+
+---
+
+## 5. Build Screenshots
+
+All screenshots below are captured directly from the built `Beat Swarm` application (zero external assets, zero real-user personal data):
+
+| Desktop Gameplay (`1280×720`, muted-legible rhythm cues) | Mobile Landscape (`844×390`, `BOLT` core & fixed-world scaling) |
+| :---: | :---: |
+| ![Beat Swarm desktop gameplay showing 128 BPM Swarm Rush phase and bottom beat strip](./docs/screenshots/gameplay-desktop.png) | ![Beat Swarm mobile landscape gameplay showing BOLT power-up diamond and PERFECT x1 feedback](./docs/screenshots/gameplay-mobile-landscape.png) |
+
+| Zero-Wi-Fi Live Leaderboard (`?mode=board`, EN/KO/JA/ZH fonts) | End-of-Run Summary & Offline QR Receipt Card (`SAVE PNG`) |
+| :---: | :---: |
+| ![Beat Swarm live leaderboard with Korean, Japanese, Chinese, and English callsigns](./docs/screenshots/live-board-multilang.png) | ![Beat Swarm finish screen showing Korean callsign and locally generated QR receipt card](./docs/screenshots/finish-card-qr.png) |
+
+---
+
+## 6. Verifiable Session & Prompt-Usage Metrics
 
 Every session ran via `junie --trust-project --log-prompt-usage --output-format=json` with `Junie 26.12.2 (4327.12)`:
 
@@ -50,7 +156,7 @@ Every session ran via `junie --trust-project --log-prompt-usage --output-format=
 
 ---
 
-## 4. Verification Performed After the Final Junie Pass
+## 7. Verification Performed After the Final Junie Pass
 
 All checks below were executed directly after commit `c5d38b6`:
 
@@ -64,7 +170,7 @@ All checks below were executed directly after commit `c5d38b6`:
 
 ---
 
-## 5. Key Takeaways for AI-Assisted Engineering
+## 8. Key Takeaways for AI-Assisted Engineering
 
 1. **Guidelines pay off immediately**: Putting explicit invariants in `.junie/guidelines.md` kept all three Junie sessions aligned on zero-dependency constraints, fixed logical world coordinates, and English-only UI rules without drifting into visual or gameplay rewrites.
 2. **Never skip `--review` on AI-authored hardening**: Pass 1's own storage-recovery fallback looked reasonable in diff review and passed 16 unit tests, yet Pass 2's adversarial `--review` proved it could wipe a booth leaderboard after a transient read error.
